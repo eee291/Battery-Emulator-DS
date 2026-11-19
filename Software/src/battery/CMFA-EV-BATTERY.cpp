@@ -5,11 +5,8 @@
 #include "../devboard/utils/events.h"
 #include "BATTERIES.h"
 
-/* The raw SOC value sits at 90% when the battery is full, so we should report back 100% once this value is reached
-Same goes for low point, when 10% is reached we report 0% */
-
 uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
-  // 0x127 Bytes 4..5 (SOC_raw) is already usable SoC in 0.0025% steps (raw_SOC / 4 = pct * 100, e.g. 40000 = 100.00%)
+  // 0x127 Bytes 4..5 (SOC_raw) is usable SoC in 0.0025% steps (raw_SOC / 4 = pct * 100, e.g. 40000 = 100.00%)
   uint32_t calc_soc = raw_SOC / 4;
   if (calc_soc > 10000) {
     calc_soc = 10000;
@@ -17,30 +14,34 @@ uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
   return (uint16_t)calc_soc;
 }
 
-void CmfaEvBattery::reset_BMS() {
-  // Toggle between Normal Drive Mode (0) and Wake Balance Mode (1)
-  if (operating_mode == 1) {
-    set_factory_mode();
+void CmfaEvBattery::set_fake_soh(float mode) {
+  // Called by GET /updateFakeBattery?battery=1&SOH=X from our 3 colored buttons at the top of /advanced:
+  //   SOH=0 -> Normal Drive Mode (0)
+  //   SOH=1 -> Toggle Wake Balance Mode (1)
+  //   SOH=2 -> Toggle Sleep Balance Mode (2)
+  int cmd = (int)(mode + 0.5f);
+  if (cmd == 1) {
+    if (operating_mode == 1) {
+      operating_mode = 0;
+    } else {
+      operating_mode = 1;
+      sleep_seq_start_ms = millis();
+    }
+  } else if (cmd == 2) {
+    if (operating_mode == 2) {
+      operating_mode = 0;
+      wakeup_started = false;
+    } else {
+      operating_mode = 2;
+      sleep_seq_start_ms = millis();
+    }
   } else {
-    operating_mode = 1;
-    wakeup_started = false;
+    bool was_sleeping = (operating_mode == 2);
+    operating_mode = 0;
+    if (was_sleeping) {
+      wakeup_started = false;
+    }
   }
-}
-
-void CmfaEvBattery::reset_NVROL() {
-  // Toggle Sleep Balance Mode (2): runs 5s NVROL shutdown countdown, then silences CAN bus
-  if (operating_mode == 2) {
-    set_factory_mode();
-  } else {
-    operating_mode = 2;
-    sleep_seq_start_ms = millis();
-  }
-}
-
-void CmfaEvBattery::set_factory_mode() {
-  // Return to Normal Drive Mode (0) and trigger 4-step Wakeup handshake if waking from sleep
-  operating_mode = 0;
-  wakeup_started = false;
 }
 
 void CmfaEvBattery::
@@ -99,13 +100,13 @@ inline String& operator<<(String& str, const T& value) {
 
 String CmfaEvBattery::get_uds_info_html() {
   String content;
-  content.reserve(1600);
+  content.reserve(1300);
 
   String mode_str;
   if (operating_mode == 0) {
     mode_str = "NORMAL DRIVE (0x43C=0x95)";
   } else if (operating_mode == 1) {
-    mode_str = "WAKE BALANCE / IDLE-CHARGE (0x43C=0x55)";
+    mode_str = "WAKE BALANCE / IDLE (0x43C=0x55)";
   } else {
     unsigned long sleep_elapsed_s = (millis() - sleep_seq_start_ms) / 1000;
     bool bms_silent = (millis() - last_bms_rx_ms) > 1500;
@@ -113,42 +114,31 @@ String CmfaEvBattery::get_uds_info_html() {
       mode_str = "SLEEP BALANCE: NVROL COUNTDOWN (" + String(5 - sleep_elapsed_s) + "s)";
     } else {
       mode_str = "SLEEP BALANCE: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
-                 (bms_silent ? "ASLEEP" : "ENTERING SLEEP...");
+                 (bms_silent ? "ASLEEP" : "SLEEPING...");
     }
   }
 
+  // Compact HTML so get_uds_info_html() + get_dtc_info_html() easily fits inside CheckedHtml buffer
   // clang-format off
   content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
              "<h4>Balancing Switches (0x912B): " << active_balance_cells << " bits active [" << balance_hex_status << "]</h4>"
-             "<div style='margin:10px 0; display:flex; gap:8px; flex-wrap:wrap; justify-content:center;'>"
-             "<button onclick=\"fetch('/factoryMode',{method:'POST'});fetch('/factoryMode');\" style='padding:10px 14px; border-radius:6px; background:#2e7d32; color:white; border:none; font-weight:bold; cursor:pointer;'>Normal Drive Mode</button>"
-             "<button onclick=\"fetch('/resetBMS',{method:'POST'});fetch('/resetBMS');\" style='padding:10px 14px; border-radius:6px; background:#1565c0; color:white; border:none; font-weight:bold; cursor:pointer;'>Toggle Wake Balance (Idle/Charge)</button>"
-             "<button onclick=\"fetch('/resetNVROL',{method:'POST'});fetch('/resetNVROL');\" style='padding:10px 14px; border-radius:6px; background:#6a1b9a; color:white; border:none; font-weight:bold; cursor:pointer;'>Toggle Sleep Balance (NVROL Sleep)</button>"
-             "</div>"
+             "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>location.reload())\" style='background:#2e7d32;margin:4px'>Normal Drive Mode</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>location.reload())\" style='background:#1565c0;margin:4px'>Toggle Wake Balance (Idle/Charge)</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>location.reload())\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button></h4>"
              "<h4>SOC U (0x9002): " << (soc_u * 0.5f) << "% (raw: " << soc_u << ")</h4>"
              "<h4>SOC Z (0x9001): " << (soc_z * 0.5f) << "% (raw: " << soc_z << ")</h4>"
              "<h4>SOH Average (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
-             "<h4>Instant current (0x900D): " << (((int32_t)instant_current_raw - 32767) * 25) << "mA</h4>"
-             "<h4>CAN current (0x127): " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
+             "<h4>Instant / CAN current: " << (((int32_t)instant_current_raw - 32767) * 25) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
              "<h4>12V voltage (0x9011): " << lead_acid_voltage << "mV</h4>"
-             "<h4>Highest cell number: " << highest_cell_voltage_number << "</h4>"
-             "<h4>Lowest cell number: " << lowest_cell_voltage_number << "</h4>"
+             "<h4>Highest / Lowest cell: #" << highest_cell_voltage_number << " / #" << lowest_cell_voltage_number << "</h4>"
              "<h4>Sum of cellvoltages (0x9006): " << ((average_voltage_of_cells * 125) / 16) << "mV</h4>"
-             "<h4>Max regen power (0x900E): " << (max_regen_power * 250) << "W</h4>"
-             "<h4>Max discharge power (0x900F): " << (max_discharge_power * 250) << "W</h4>"
-             "<h4>Max charge power (0x9018): " << (maximum_charge_power * 250) << "W</h4>"
-             "<h4>Average temperature (0x9012): " << (average_temperature / 10.0f) << " &deg;C (" << average_temperature << "dC)</h4>"
-             "<h4>Maximum temperature (0x9014): " << (maximum_temperature / 10.0f) << " &deg;C (" << maximum_temperature << "dC)</h4>"
-             "<h4>Minimum temperature (0x9013): " << (minimum_temperature / 10.0f) << " &deg;C (" << minimum_temperature << "dC)</h4>"
-             "<h4>Cumulative energy discharged (0x9245): " << cumulative_energy_when_discharging << "Wh</h4>"
-             "<h4>Cumulative energy charged (0x9243): " << cumulative_energy_when_charging << "Wh</h4>"
+             "<h4>Max regen / dis / chg: " << (max_regen_power * 250) << "W / " << (max_discharge_power * 250) << "W / " << (maximum_charge_power * 250) << "W</h4>"
+             "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
+             "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
              "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
              "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
-             "<h4>0x127 B0 (BMS CAN State): 0x" << String(rx_127_b0, HEX) << "</h4>"
-             "<h4>0x3D6 Broadcast Charge/Discharge: " << charge_power_w << "W / " << discharge_power_w << "W</h4>"
-             "<h4>0x3D7 B0 (Pack Mode): 0x" << String(rx_3d7_b0, HEX) << "</h4>"
-             "<h4>0x43C B0 (Pack Flags): 0x" << String(rx_43c_b0, HEX) << "</h4>"
-             "<h4>0x3D4 Sent: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT (SLEEP)" : "ACTIVE") << "</h4>";
+             "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
+             "<h4>0x3D6 Broadcast Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : "ACTIVE") << "</h4>";
   // clang-format on
 
   return content;
@@ -608,16 +598,17 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_3D4.data.u8[6] = 0x80;
       CMFA_3D4.data.u8[7] = 0x14;
     } else if (operating_mode == 1) {
-      // Step 3B: WAKE BALANCE MODE (Stationary Slow Charge / Idle from saulius_windows.txt)
-      // Sets 0x43C Byte 0 = 0x55 (Pack Idle Flag SET) so BMS allows balancing while awake
-      const uint8_t d134[8] = {0x91, 0x4F, 0xB2, 0x5F, 0xC2, 0x4C, 0x80, 0x00};
-      const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5D, 0x3E, 0x28, 0x32};
-      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x51, 0x51, 0x76, 0x10};
-      const uint8_t d261[8] = {0x55, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-      const uint8_t d262[8] = {0x01, 0x4B, 0x00, 0x29, 0x01, 0xC7, 0x00, 0x11};
-      const uint8_t d3d3[8] = {0x47, 0x1F, 0x00, 0x02, 0x5D, 0x20, 0xB2, 0xDA};
-      const uint8_t d42b[7] = {0x69, 0x00, 0x29, 0x2A, 0x1A, 0x00, 0x00};
-      const uint8_t d442[6] = {0x5F, 0x03, 0x2A, 0x51, 0x68, 0x08};
+      // Step 3B: WAKE BALANCE MODE (Exact live Drive -> Idle transition from saulius_windows.txt 6169.9s -> 6171.5s)
+      // Flips BMS 0x3D7 B0 from 0x24 -> 0x2A (Idle) and 0x43C B0 from 0x95 -> 0x55 (Pack Idle Flag SET)
+      unsigned long idle_dt = currentMillis - sleep_seq_start_ms;
+      const uint8_t d134[8] = {0x97, 0x4E, 0xE2, 0x59, 0x71, 0x8C, 0x7C, 0x00};
+      const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x57, 0xBC, 0x28, 0x3C};
+      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x49, 0x47, 0x76, 0x10};
+      const uint8_t d261[8] = {0xAA, 0x01, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
+      const uint8_t d262[8] = {0x01, 0xA3, 0x00, 0x1D, 0x00, 0x3D, 0x00, 0x0D};
+      const uint8_t d3d3[8] = {(uint8_t)((idle_dt < 800) ? 0x8B : 0x4B), 0x22, 0x00, 0x02, 0x5D, 0x80, 0xB2, 0xDA};
+      const uint8_t d42b[7] = {0x5E, 0x00, 0x23, 0x90, 0x00, 0x00, 0x00};
+      const uint8_t d442[6] = {0x61, 0x20, 0x36, 0x50, 0x5E, 0x08};
       memcpy(CMFA_134.data.u8, d134, 8);
       memcpy(CMFA_231.data.u8, d231, 8);
       memcpy(CMFA_251.data.u8, d251, 8);
@@ -626,13 +617,13 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       memcpy(CMFA_3D3.data.u8, d3d3, 8);
       memcpy(CMFA_42B.data.u8, d42b, 7);
       memcpy(CMFA_442.data.u8, d442, 6);
-      CMFA_3D5.data.u8[3] = 0x60;
+      CMFA_3D5.data.u8[3] = 0x00;
       CMFA_3D5.data.u8[5] = 0x00;
       CMFA_3D5.data.u8[6] = 0x00;
       CMFA_431.data.u8[0] = 0x9C;
       CMFA_431.data.u8[1] = 0x40;
-      CMFA_3D4.data.u8[6] = 0x98;
-      CMFA_3D4.data.u8[7] = 0x22;  // OperatingType = Slow Charging / Stationary Balance
+      CMFA_3D4.data.u8[6] = (idle_dt < 900) ? 0x80 : 0x98;
+      CMFA_3D4.data.u8[7] = (idle_dt < 100) ? 0x06 : ((idle_dt < 700) ? 0x66 : 0x62);
     } else {
       // Step 3A: NORMAL DRIVE STATE (dt >= 1500ms)
       const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};

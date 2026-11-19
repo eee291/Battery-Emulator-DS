@@ -19,12 +19,9 @@ class CmfaEvBattery : public UdsCanBattery {
   String get_uds_info_html() override;
 
   bool supports_charged_energy() { return true; }
-  bool supports_reset_BMS() override { return true; }
-  bool supports_reset_NVROL() override { return true; }
-  bool supports_factory_mode_method() override { return true; }
-  void reset_BMS() override;         // Toggles Wake Balance Mode (Idle/Charge)
-  void reset_NVROL() override;       // Starts / Stops Sleep Balance Mode (NVROL Sleep)
-  void set_factory_mode() override;  // Returns to Normal Drive Mode
+
+  // Wired to GET /updateFakeBattery?battery=1&SOH=X for our 3 colored mode buttons at the top of /advanced
+  void set_fake_soh(float mode) override;
 
  protected:
   // Called by UdsCanBattery for every successful PID response.
