@@ -43,11 +43,11 @@ class CmfaEvBattery : public UdsCanBattery {
 
   uint16_t rescale_raw_SOC(uint32_t raw_SOC);
 
-  static const int MAX_PACK_VOLTAGE_DV = 3040;  // 5000 = 500.0V
+  static const int MAX_PACK_VOLTAGE_DV = 3061;  // 5000 = 500.0V
   static const int MIN_PACK_VOLTAGE_DV = 2185;
-  static const int MAX_CELL_DEVIATION_MV = 100;
-  static const int MAX_CELL_VOLTAGE_MV = 4250;  // Emergency stop if above
-  static const int MIN_CELL_VOLTAGE_MV = 2700;  // Emergency stop if below
+  static const int MAX_CELL_DEVIATION_MV = 300;
+  static const int MAX_CELL_VOLTAGE_MV = 4255;  // Emergency stop if above
+  static const int MIN_CELL_VOLTAGE_MV = 2800;  // Emergency stop if below
 
   // OBD2 PID polls
   static const int PID_POLL_SOCZ = 0x9001;
