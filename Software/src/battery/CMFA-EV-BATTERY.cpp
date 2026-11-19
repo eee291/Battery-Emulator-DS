@@ -66,15 +66,6 @@ inline String& operator<<(String& str, const T& value) {
   return str;
 }
 
-// Balancing stats are stored in 1/1024 Ah or 1/1024 h units.
-// Treat the INT32_MIN sentinel as zero.
-static int32_t bal_mAh(int32_t v) {
-  return (v == INT32_MIN) ? 0 : (v * 125) / 128;
-}
-static int32_t bal_s(int32_t v) {
-  return (v == INT32_MIN) ? 0 : (v * 225) / 64;
-}
-
 String CmfaEvBattery::get_uds_info_html() {
   String content;
   content.reserve(900);
@@ -214,13 +205,13 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
       lead_acid_voltage = (uint16_t)value;
       break;
     case PID_POLL_AVERAGE_TEMPERATURE:
-      average_temperature = (int16_t)(((int32_t)value - 40) / 10);
+      average_temperature = (int16_t)(((int32_t)value - 40) * 10);
       break;
     case PID_POLL_MIN_TEMPERATURE:
-      minimum_temperature = (int16_t)(((int32_t)value - 40) / 10);
+      minimum_temperature = (int16_t)(((int32_t)value - 40) * 10);
       break;
     case PID_POLL_MAX_TEMPERATURE:
-      maximum_temperature = (int16_t)(((int32_t)value - 40) / 10);
+      maximum_temperature = (int16_t)(((int32_t)value - 40) * 10);
       break;
     case PID_POLL_MAX_CHARGE_POWER:
       maximum_charge_power = (uint16_t)value;
@@ -283,7 +274,7 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
       temporisation = value;
       break;
     case PID_POLL_PACK_TIME_LIFE:
-      // DID 0x91CF is 4 bytes with bit 31 set and shifted left by 5 bits (e.g. 0x80255B20 -> 0x012AD9 = 76505 min)
+      // DID 0x91CF is 4 bytes with bit 31 set and Step = 0.03125 km (>> 5)
       pack_time_life = (value & 0x7FFFFFFFu) >> 5;
       if (initial_pack_time_life == UINT32_MAX)
         initial_pack_time_life = pack_time_life;
@@ -295,9 +286,6 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
         initial_absolute_time_saved = absolute_time_saved;
       break;
     case PID_POLL_BALANCE_SWITCHES: {
-      // Assumed to use the same encoding as RENAULT-ZOE-2-BATTERY, with the
-      // bitmap at the end of the payload, cell 1 in bit 0 of the last byte.
-      // May not be correct!
       uint8_t cells = datalayer_battery->info.number_of_cells;
       if (length < (cells + 7) / 8) {
         break;
@@ -343,36 +331,43 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
 void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
   if (boot_start_ms == 0) {
     boot_start_ms = currentMillis;
+    last_minute_tick_ms = currentMillis;
   }
 
-  // Start wakeup sequence as soon as both time DIDs are read, or after 2.0s timeout so it never deadlocks
-  if (!wakeup_started && ((initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX) ||
-                          (currentMillis - boot_start_ms >= 2000))) {
-    wakeup_started = true;
-    wakeup_start_ms = currentMillis;
-    last_minute_tick_ms = currentMillis;
-    if (pack_time_life == 0) {
-      pack_time_life = 0x012AD9;  // Fallback seed from working car log if BMS reports 0
-    }
-    if (absolute_time_saved == 0) {
-      absolute_time_saved = 0x284AAA;  // Fallback seed from working car log if BMS reports 0
+  // If the BMS is ALREADY in Operational mode (e.g. 0x35 / 0x3C / 0x15) when BE restarts,
+  // jump straight to Step 3 (dt >= 5000ms) so we don't reset an already-running BMS!
+  if (!wakeup_started) {
+    if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF) {
+      wakeup_started = true;
+      wakeup_start_ms = (currentMillis > 5000) ? (currentMillis - 5000) : 0;
+    } else if ((initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX) ||
+               (currentMillis - boot_start_ms >= 500)) {
+      wakeup_started = true;
+      wakeup_start_ms = currentMillis;
     }
   }
 
   // Increment 0x3D4 minute counter (Bytes 3..5 = absolute_time_saved) every 60 seconds
   // Keep Bytes 0..2 (pack_time_life = Batt_mileage [km]) constant while stationary
-  if (wakeup_started && (currentMillis - last_minute_tick_ms >= 60000)) {
+  if (currentMillis - last_minute_tick_ms >= 60000) {
     last_minute_tick_ms += 60000;
-    absolute_time_saved++;
+    if (absolute_time_saved != 0) {
+      absolute_time_saved++;
+    }
   }
 
-  // Send 10ms CAN Messages + 100ms sub-slot messages (spread across 10ms ticks to prevent TX queue overflow)
+  // Send 10ms CAN Messages + 100ms sub-slot messages immediately from boot (zero gap on restart)
   if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
     previousMillis10ms = currentMillis;
 
-    unsigned long dt = wakeup_started ? (currentMillis - wakeup_start_ms) : 0;
+    // If BMS is already operational on a warm BE restart, force dt = 5000ms (Step 3)
+    unsigned long dt = 0;
+    if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF && wakeup_started && (currentMillis - wakeup_start_ms < 4500)) {
+      dt = 5000;
+    } else if (wakeup_started) {
+      dt = currentMillis - wakeup_start_ms;
+    }
 
-    // Update EVC state-machine frames based on elapsed wakeup time (matching saulius_windows.txt 4332.3s -> 4336.6s)
     if (!wakeup_started || dt < 200) {
       // Step 0: Bus Wake (0..200ms)
       const uint8_t d134[8] = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00};
@@ -423,12 +418,18 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     } else {
       // Step 3: Operational Drive State (dt >= 1500ms)
       const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};
+      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
+      const uint8_t d262[8] = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21};
       const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, (uint8_t)((dt < 3000) ? 0x92 : 0xB2), 0x1A, 0x00, 0x00};
       const uint8_t d442[6] = {0x5A, 0x00, 0x29, 0x00, 0x6A, 0x10};
       memcpy(CMFA_134.data.u8, d134, 8);
+      memcpy(CMFA_251.data.u8, d251, 8);
+      memcpy(CMFA_262.data.u8, d262, 8);
       memcpy(CMFA_42B.data.u8, d42b, 7);
       memcpy(CMFA_442.data.u8, d442, 6);
       CMFA_3D5.data.u8[3] = 0x40;
+      CMFA_3D5.data.u8[5] = 0x00;
+      CMFA_3D5.data.u8[6] = 0x00;
       if (dt >= 4300) {
         CMFA_431.data.u8[0] = 0x9C;
         CMFA_431.data.u8[1] = 0x40;
@@ -437,13 +438,16 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_3D4.data.u8[7] = (dt < 6000) ? 0x14 : ((dt < 16000) ? 0x0C : 0x04);
     }
 
-    // Populate 0x3D4 24-bit minute counters
-    CMFA_3D4.data.u8[0] = (pack_time_life >> 16) & 0xFF;
-    CMFA_3D4.data.u8[1] = (pack_time_life >> 8) & 0xFF;
-    CMFA_3D4.data.u8[2] = pack_time_life & 0xFF;
-    CMFA_3D4.data.u8[3] = (absolute_time_saved >> 16) & 0xFF;
-    CMFA_3D4.data.u8[4] = (absolute_time_saved >> 8) & 0xFF;
-    CMFA_3D4.data.u8[5] = absolute_time_saved & 0xFF;
+    // Use read values if available, or valid fallback seeds during the first 200ms of boot
+    uint32_t tx_mileage = (pack_time_life != 0) ? pack_time_life : 0x00697D;  // 27005 km
+    uint32_t tx_minutes = (absolute_time_saved != 0) ? absolute_time_saved : 0x284AAA;
+
+    CMFA_3D4.data.u8[0] = (tx_mileage >> 16) & 0xFF;
+    CMFA_3D4.data.u8[1] = (tx_mileage >> 8) & 0xFF;
+    CMFA_3D4.data.u8[2] = tx_mileage & 0xFF;
+    CMFA_3D4.data.u8[3] = (tx_minutes >> 16) & 0xFF;
+    CMFA_3D4.data.u8[4] = (tx_minutes >> 8) & 0xFF;
+    CMFA_3D4.data.u8[5] = tx_minutes & 0xFF;
 
     // 1. Transmit 10ms EVC frames
     CMFA_135.data.u8[1] = content_135[counter_10ms];
@@ -460,50 +464,48 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     transmit_can_frame(&CMFA_261);
     transmit_can_frame(&CMFA_262);
 
-    // 2. Transmit 100ms / 1000ms EVC frames spread across the 10 sub-slots (0..9)
-    if (wakeup_started) {
-      switch (subslot_100ms) {
-        case 0:
-          transmit_can_frame(&CMFA_431);
-          break;
-        case 1:
-          transmit_can_frame(&CMFA_42B);
-          break;
-        case 2:
-          transmit_can_frame(&CMFA_3D3);
-          break;
-        case 3:
-          transmit_can_frame(&CMFA_3D4);
-          break;
-        case 4:
-          CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
-          counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
-          transmit_can_frame(&CMFA_443);
-          transmit_can_frame(&CMFA_442);
-          break;
-        case 5:
-          transmit_can_frame(&CMFA_59B);
-          transmit_can_frame(&CMFA_3D5);
-          break;
-        case 6:
-          transmit_can_frame(&CMFA_511);
-          break;
-        case 7:
-          if (tick_100ms_count % 10 == 0) {  // Every 1000ms
-            transmit_can_frame(&CMFA_69F);
-          }
-          break;
-        case 8:
-          if (tick_100ms_count % 30 == 0) {  // Every 3000ms
-            transmit_can_frame(&CMFA_5D5);
-          }
-          break;
-        case 9:
-          tick_100ms_count++;
-          break;
-      }
-      subslot_100ms = (subslot_100ms + 1) % 10;
+    // 2. Transmit 100ms / 1000ms EVC frames immediately from boot (no wakeup_started delay)
+    switch (subslot_100ms) {
+      case 0:
+        transmit_can_frame(&CMFA_431);
+        break;
+      case 1:
+        transmit_can_frame(&CMFA_42B);
+        break;
+      case 2:
+        transmit_can_frame(&CMFA_3D3);
+        break;
+      case 3:
+        transmit_can_frame(&CMFA_3D4);
+        break;
+      case 4:
+        CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
+        counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
+        transmit_can_frame(&CMFA_443);
+        transmit_can_frame(&CMFA_442);
+        break;
+      case 5:
+        transmit_can_frame(&CMFA_59B);
+        transmit_can_frame(&CMFA_3D5);
+        break;
+      case 6:
+        transmit_can_frame(&CMFA_511);
+        break;
+      case 7:
+        if (tick_100ms_count % 10 == 0) {  // Every 1000ms
+          transmit_can_frame(&CMFA_69F);
+        }
+        break;
+      case 8:
+        if (tick_100ms_count % 30 == 0) {  // Every 3000ms
+          transmit_can_frame(&CMFA_5D5);
+        }
+        break;
+      case 9:
+        tick_100ms_count++;
+        break;
     }
+    subslot_100ms = (subslot_100ms + 1) % 10;
   }
 
   // UDS PID polling and DTC handling
