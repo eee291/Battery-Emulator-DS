@@ -1,21 +1,14 @@
 #ifndef CMFA_EV_BATTERY_H
 #define CMFA_EV_BATTERY_H
 #include "../datalayer/datalayer.h"
-#include "../datalayer/datalayer_extended.h"
 #include "UdsCanBattery.h"
 
 class CmfaEvBattery : public UdsCanBattery {
  public:
-  // Constructor
-  CmfaEvBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, DATALAYER_INFO_CMFAEV* extended, CAN_Interface targetCan,
-                uint8_t b_index)
-      : UdsCanBattery(targetCan),
-        datalayer_battery(datalayer_ptr),
-        datalayer_cmfa(extended),
-        battery_index(b_index) {
-    allows_contactor_closing = nullptr;
-  }
-  CmfaEvBattery() : UdsCanBattery(CAN_NATIVE), datalayer_battery(nullptr), datalayer_cmfa(nullptr), battery_index(0) {}
+  // Constructors matching BATTERIES.cpp
+  CmfaEvBattery() : UdsCanBattery(CAN_NATIVE), datalayer_battery(&datalayer.battery) {}
+  CmfaEvBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, CAN_Interface targetCan)
+      : UdsCanBattery(targetCan), datalayer_battery(datalayer_ptr) {}
 
   static constexpr const char* Name = "CMFA platform, 27 kWh battery";
 
@@ -39,8 +32,6 @@ class CmfaEvBattery : public UdsCanBattery {
 
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
-  DATALAYER_INFO_CMFAEV* datalayer_cmfa;
-  uint8_t battery_index;
 
   uint16_t rescale_raw_SOC(uint32_t SOC_raw);
 
