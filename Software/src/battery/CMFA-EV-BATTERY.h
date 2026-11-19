@@ -72,8 +72,8 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_BATTERY_IDENTIFICATION = 0x901B;
   static const int PID_POLL_100MS_CURRENT = 0x925D;        //Same as on Zoe?
   static const int PID_POLL_TEMPORISATION = 0x9281;        //Same as on Zoe?
-  static const int PID_POLL_PACK_TIME_LIFE = 0x91C1;       //Same as on Zoe?
-  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x9261;  //Same as on Zoe?
+  static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;       //Dacia Spring Pack Life Time ((val & 0x7FFFFFFF) >> 5) -> 0x3D4 B0..2
+  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x91C1;  //Dacia Spring Absolute Time -> 0x3D4 B3..5
   static const int PID_POLL_CELL_1 = 0x9021;
   static const int PID_POLL_CELL_2 = 0x9022;
   static const int PID_POLL_CELL_3 = 0x9023;
@@ -179,14 +179,79 @@ class CmfaEvBattery : public UdsCanBattery {
                         .ext_ID = false,
                         .DLC = 8,
                         .ID = 0x134,
-                        .data = {0x90, 0x8A, 0x7E, 0x3E, 0xB2, 0x4C, 0x80, 0x00}};
+                        .data = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00}};
   CAN_frame CMFA_135 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x135, .data = {0xD5, 0x85, 0x38, 0x80, 0x01}};
+  CAN_frame CMFA_231 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 8,
+                        .ID = 0x231,
+                        .data = {0x27, 0x10, 0x27, 0x10, 0x5B, 0x68, 0x28, 0x3C}};
+  CAN_frame CMFA_240 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 8,
+                        .ID = 0x240,
+                        .data = {0x27, 0x02, 0x27, 0x0F, 0x28, 0x5A, 0x27, 0xCE}};
+  CAN_frame CMFA_251 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 8,
+                        .ID = 0x251,
+                        .data = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10}};
+  CAN_frame CMFA_261 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 8,
+                        .ID = 0x261,
+                        .data = {0xAA, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10}};
+  CAN_frame CMFA_262 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 8,
+                        .ID = 0x262,
+                        .data = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21}};
   CAN_frame CMFA_3D3 = {.FD = false,
                         .ext_ID = false,
                         .DLC = 8,
                         .ID = 0x3D3,
-                        .data = {0x47, 0x30, 0x00, 0x02, 0x5D, 0x80, 0x5D, 0xE7}};
+                        .data = {0x47, 0x1E, 0x00, 0x01, 0xB2, 0x80, 0x5D, 0xD2}};
+  CAN_frame CMFA_3D4 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 8,
+                        .ID = 0x3D4,
+                        .data = {0x01, 0x2A, 0xD9, 0x28, 0x4A, 0xAA, 0x80, 0x04}};
+  CAN_frame CMFA_3D5 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 7,
+                        .ID = 0x3D5,
+                        .data = {0xFF, 0xFF, 0x1E, 0xE0, 0x00, 0x00, 0x00}};
+  CAN_frame CMFA_42B = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 7,
+                        .ID = 0x42B,
+                        .data = {0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00}};
+  CAN_frame CMFA_431 = {.FD = false, .ext_ID = false, .DLC = 2, .ID = 0x431, .data = {0xFF, 0xFC}};
+  CAN_frame CMFA_442 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 6,
+                        .ID = 0x442,
+                        .data = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10}};
+  CAN_frame CMFA_443 = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x443, .data = {0x00, 0x2D, 0x00}};
+  CAN_frame CMFA_511 = {.FD = false,
+                        .ext_ID = false,
+                        .DLC = 7,
+                        .ID = 0x511,
+                        .data = {0x04, 0x45, 0x82, 0xC9, 0x43, 0x17, 0xBC}};
   CAN_frame CMFA_59B = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x59B, .data = {0x00, 0x02, 0x00}};
+  CAN_frame CMFA_5D5 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x5D5, .data = {0x00, 0x00, 0x00, 0x00, 0x00}};
+  CAN_frame CMFA_69F = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x69F, .data = {0x16, 0x63, 0x22, 0x5F}};
+
+  unsigned long boot_start_ms = 0;
+  unsigned long wakeup_start_ms = 0;
+  unsigned long last_minute_tick_ms = 0;
+  bool wakeup_started = false;
+  uint8_t subslot_100ms = 0;
+  uint8_t counter_100ms_443 = 0;
+  uint16_t tick_100ms_count = 0;
+  uint8_t rx_127_b0 = 0;
+  uint8_t rx_3d7_b0 = 0;
+  uint8_t rx_43c_b0 = 0;
   bool end_of_charge = false;
   bool interlock_flag = false;
   uint16_t soc_z = 0;
@@ -245,7 +310,7 @@ class CmfaEvBattery : public UdsCanBattery {
   uint32_t SOC_raw = 20000;
   uint16_t SOH = 99;
   int16_t current_raw = 2000;
-  uint32_t instant_current_raw = 48000;
+  uint32_t instant_current_raw = 32767;
   uint32_t averaged_current_raw = 32640;
   uint16_t pack_voltage = 0;
   int16_t highest_cell_temperature = 0;
