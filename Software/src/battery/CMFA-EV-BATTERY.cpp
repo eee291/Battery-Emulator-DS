@@ -343,21 +343,186 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
 void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
   if (boot_start_ms == 0) {
     boot_start_ms = currentMillis;
+    last_minute_tick_ms = currentMillis;
   }
 
-  // Start wakeup sequence as soon as both time DIDs are read, or after 2.0s timeout so it never deadlocks
-  if (!wakeup_started && ((initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX) ||
-                          (currentMillis - boot_start_ms >= 2000))) {
-    wakeup_started = true;
-    wakeup_start_ms = currentMillis;
-    last_minute_tick_ms = currentMillis;
-    if (pack_time_life == 0) {
-      pack_time_life = 0x012AD9;  // Fallback seed from working car log if BMS reports 0
-    }
-    if (absolute_time_saved == 0) {
-      absolute_time_saved = 0x284AAA;  // Fallback seed from working car log if BMS reports 0
+  // If the BMS is ALREADY in Operational mode (e.g. 0x35 / 0x3C / 0x15) when BE restarts,
+  // jump straight to Step 3 (dt >= 5000ms) so we don't reset an already-running BMS!
+  if (!wakeup_started) {
+    if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF) {
+      wakeup_started = true;
+      wakeup_start_ms = (currentMillis > 5000) ? (currentMillis - 5000) : 0;
+    } else if ((initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX) ||
+               (currentMillis - boot_start_ms >= 500)) {
+      wakeup_started = true;
+      wakeup_start_ms = currentMillis;
     }
   }
+
+  // Increment 0x3D4 minute counter (Bytes 3..5 = absolute_time_saved) every 60 seconds
+  // Keep Bytes 0..2 (pack_time_life = Batt_mileage [km]) constant while stationary
+  if (currentMillis - last_minute_tick_ms >= 60000) {
+    last_minute_tick_ms += 60000;
+    if (absolute_time_saved != 0) {
+      absolute_time_saved++;
+    }
+  }
+
+  // Send 10ms CAN Messages + 100ms sub-slot messages immediately from boot (zero gap on restart)
+  if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
+    previousMillis10ms = currentMillis;
+
+    // If BMS is already operational on a warm BE restart, force dt = 5000ms (Step 3)
+    unsigned long dt = 0;
+    if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF && wakeup_started && (currentMillis - wakeup_start_ms < 4500)) {
+      dt = 5000;
+    } else if (wakeup_started) {
+      dt = currentMillis - wakeup_start_ms;
+    }
+
+    if (!wakeup_started || dt < 200) {
+      // Step 0: Bus Wake (0..200ms)
+      const uint8_t d134[8] = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00};
+      const uint8_t d251[8] = {0x10, 0x00, 0x00, 0xF2, 0x2E, 0x2D, 0x76, 0x10};
+      const uint8_t d262[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+      const uint8_t d42b[7] = {0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00};
+      const uint8_t d442[6] = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10};
+      memcpy(CMFA_134.data.u8, d134, 8);
+      memcpy(CMFA_251.data.u8, d251, 8);
+      memcpy(CMFA_262.data.u8, d262, 8);
+      memcpy(CMFA_42B.data.u8, d42b, 7);
+      memcpy(CMFA_442.data.u8, d442, 6);
+      CMFA_431.data.u8[0] = 0xFF;
+      CMFA_431.data.u8[1] = 0xFC;
+      CMFA_3D5.data.u8[3] = 0xE0;
+      CMFA_3D5.data.u8[5] = (dt >= 100) ? 0xFF : 0x00;
+      CMFA_3D5.data.u8[6] = (dt >= 100) ? 0xFF : 0x00;
+      CMFA_3D4.data.u8[6] = 0x80;
+      CMFA_3D4.data.u8[7] = 0x04;
+    } else if (dt < 400) {
+      // Step 1: Precharge Request (200..400ms)
+      const uint8_t d134[8] = {0x01, 0xCE, 0x3C, 0x55, 0xD2, 0xEC, 0x80, 0x00};
+      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, (uint8_t)((dt < 300) ? 0x12 : 0x92), 0x1A, 0x00, 0x00};
+      const uint8_t d442[6] = {0x5B, 0x00, 0x29, 0x00, 0x6A, 0x10};
+      memcpy(CMFA_134.data.u8, d134, 8);
+      memcpy(CMFA_42B.data.u8, d42b, 7);
+      memcpy(CMFA_442.data.u8, d442, 6);
+      CMFA_431.data.u8[0] = 0x65;
+      CMFA_431.data.u8[1] = 0xF0;
+      CMFA_3D5.data.u8[3] = (dt < 300) ? 0xE0 : 0x00;
+      CMFA_3D5.data.u8[5] = 0x00;
+      CMFA_3D5.data.u8[6] = 0x00;
+      CMFA_3D4.data.u8[6] = 0x80;
+      CMFA_3D4.data.u8[7] = 0x14;
+    } else if (dt < 1500) {
+      // Step 2: HV Contactor Close & Power Limit Enable (400..1500ms)
+      const uint8_t d134[8] = {0x02, 0x50, 0x8C, 0x63, 0xD2, 0x4C, 0x80, 0x00};
+      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
+      const uint8_t d262[8] = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21};
+      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, 0x92, 0x1A, 0x00, 0x00};
+      memcpy(CMFA_134.data.u8, d134, 8);
+      memcpy(CMFA_251.data.u8, d251, 8);
+      memcpy(CMFA_262.data.u8, d262, 8);
+      memcpy(CMFA_42B.data.u8, d42b, 7);
+      CMFA_3D5.data.u8[3] = (dt < 500) ? 0x00 : 0x40;
+      CMFA_3D4.data.u8[6] = 0x80;
+      CMFA_3D4.data.u8[7] = 0x14;
+    } else {
+      // Step 3: Operational Drive State (dt >= 1500ms)
+      const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};
+      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
+      const uint8_t d262[8] = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21};
+      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, (uint8_t)((dt < 3000) ? 0x92 : 0xB2), 0x1A, 0x00, 0x00};
+      const uint8_t d442[6] = {0x5A, 0x00, 0x29, 0x00, 0x6A, 0x10};
+      memcpy(CMFA_134.data.u8, d134, 8);
+      memcpy(CMFA_251.data.u8, d251, 8);
+      memcpy(CMFA_262.data.u8, d262, 8);
+      memcpy(CMFA_42B.data.u8, d42b, 7);
+      memcpy(CMFA_442.data.u8, d442, 6);
+      CMFA_3D5.data.u8[3] = 0x40;
+      CMFA_3D5.data.u8[5] = 0x00;
+      CMFA_3D5.data.u8[6] = 0x00;
+      if (dt >= 4300) {
+        CMFA_431.data.u8[0] = 0x9C;
+        CMFA_431.data.u8[1] = 0x40;
+      }
+      CMFA_3D4.data.u8[6] = 0x80;
+      CMFA_3D4.data.u8[7] = (dt < 6000) ? 0x14 : ((dt < 16000) ? 0x0C : 0x04);
+    }
+
+    // Use read values if available, or valid fallback seeds during the first 200ms of boot
+    uint32_t tx_mileage = (pack_time_life != 0) ? pack_time_life : 0x00697D;     // 27005 km
+    uint32_t tx_minutes = (absolute_time_saved != 0) ? absolute_time_saved : 0x284AAA;
+
+    CMFA_3D4.data.u8[0] = (tx_mileage >> 16) & 0xFF;
+    CMFA_3D4.data.u8[1] = (tx_mileage >> 8) & 0xFF;
+    CMFA_3D4.data.u8[2] = tx_mileage & 0xFF;
+    CMFA_3D4.data.u8[3] = (tx_minutes >> 16) & 0xFF;
+    CMFA_3D4.data.u8[4] = (tx_minutes >> 8) & 0xFF;
+    CMFA_3D4.data.u8[5] = tx_minutes & 0xFF;
+
+    // 1. Transmit 10ms EVC frames
+    CMFA_135.data.u8[1] = content_135[counter_10ms];
+    CMFA_125.data.u8[3] = content_125[counter_10ms];
+    counter_10ms = (counter_10ms + 1) % 16;
+
+    transmit_can_frame(&CMFA_135);
+    transmit_can_frame(&CMFA_134);
+    transmit_can_frame(&CMFA_125);
+    transmit_can_frame(&CMFA_1EA);
+    transmit_can_frame(&CMFA_231);
+    transmit_can_frame(&CMFA_240);
+    transmit_can_frame(&CMFA_251);
+    transmit_can_frame(&CMFA_261);
+    transmit_can_frame(&CMFA_262);
+
+    // 2. Transmit 100ms / 1000ms EVC frames immediately from boot (no wakeup_started delay)
+    switch (subslot_100ms) {
+      case 0:
+        transmit_can_frame(&CMFA_431);
+        break;
+      case 1:
+        transmit_can_frame(&CMFA_42B);
+        break;
+      case 2:
+        transmit_can_frame(&CMFA_3D3);
+        break;
+      case 3:
+        transmit_can_frame(&CMFA_3D4);
+        break;
+      case 4:
+        CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
+        counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
+        transmit_can_frame(&CMFA_443);
+        transmit_can_frame(&CMFA_442);
+        break;
+      case 5:
+        transmit_can_frame(&CMFA_59B);
+        transmit_can_frame(&CMFA_3D5);
+        break;
+      case 6:
+        transmit_can_frame(&CMFA_511);
+        break;
+      case 7:
+        if (tick_100ms_count % 10 == 0) {  // Every 1000ms
+          transmit_can_frame(&CMFA_69F);
+        }
+        break;
+      case 8:
+        if (tick_100ms_count % 30 == 0) {  // Every 3000ms
+          transmit_can_frame(&CMFA_5D5);
+        }
+        break;
+      case 9:
+        tick_100ms_count++;
+        break;
+    }
+    subslot_100ms = (subslot_100ms + 1) % 10;
+  }
+
+  // UDS PID polling and DTC handling
+  transmit_uds_can(currentMillis);
+}
 
   // Increment 0x3D4 minute counter (Bytes 3..5 = absolute_time_saved) every 60 seconds
   // Keep Bytes 0..2 (pack_time_life = Batt_mileage [km]) constant while stationary
