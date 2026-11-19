@@ -92,11 +92,9 @@ String CmfaEvBattery::get_uds_info_html() {
              "<h4>Max regen power (0x900E): " << (max_regen_power * 250) << "W</h4>"
              "<h4>Max discharge power (0x900F): " << (max_discharge_power * 250) << "W</h4>"
              "<h4>Max charge power (0x9018): " << (maximum_charge_power * 250) << "W</h4>"
-             "<h4>SOH available power (0x91BC): " << SOH_available_power << "</h4>"
-             "<h4>SOH generated power (0x91BD): " << SOH_generated_power << "</h4>"
-             "<h4>Average temperature (0x9012): " << average_temperature << "dC</h4>"
-             "<h4>Maximum temperature (0x9014): " << maximum_temperature << "dC</h4>"
-             "<h4>Minimum temperature (0x9013): " << minimum_temperature << "dC</h4>"
+             "<h4>Average temperature (0x9012): " << (average_temperature / 10.0f) << " &deg;C (" << average_temperature << "dC)</h4>"
+             "<h4>Maximum temperature (0x9014): " << (maximum_temperature / 10.0f) << " &deg;C (" << maximum_temperature << "dC)</h4>"
+             "<h4>Minimum temperature (0x9013): " << (minimum_temperature / 10.0f) << " &deg;C (" << minimum_temperature << "dC)</h4>"
              "<h4>Cumulative energy discharged (0x9245): " << cumulative_energy_when_discharging << "Wh</h4>"
              "<h4>Cumulative energy charged (0x9243): " << cumulative_energy_when_charging << "Wh</h4>"
              "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
@@ -531,14 +529,12 @@ void CmfaEvBattery::setup(void) {  // Performs one time setup at startup
       PID_POLL_SOCZ,
       PID_POLL_USOC,
       PID_POLL_INSTANT_CURRENT,
-      PID_POLL_MAX_REGEN,
-      PID_POLL_MAX_DISCHARGE_POWER,
-      PID_POLL_MAX_CHARGE_POWER,
-      PID_POLL_SOH_AVAILABLE_POWER_CALCULATION,
-      PID_POLL_SOH_GENERATED_POWER_CALCULATION,
       PID_POLL_AVERAGE_TEMPERATURE,
       PID_POLL_MIN_TEMPERATURE,
       PID_POLL_MAX_TEMPERATURE,
+      PID_POLL_MAX_REGEN,
+      PID_POLL_MAX_DISCHARGE_POWER,
+      PID_POLL_MAX_CHARGE_POWER,
       PID_POLL_END_OF_CHARGE_FLAG,
       PID_POLL_INTERLOCK_FLAG,
       PID_POLL_PACK_TIME_LIFE,
