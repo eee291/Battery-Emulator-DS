@@ -22,6 +22,11 @@ void CmfaEvBattery::set_fake_soh(float mode) {
   int cmd = (int)(mode + 0.5f);
   if (cmd == 1) {
     if (operating_mode == 0 || operating_mode == 2) {
+      if (operating_mode == 2) {
+        wakeup_started = false;
+        rx_127_b0 = 0;
+        last_bms_rx_ms = 0;
+      }
       operating_mode = 1;
       sleep_seq_start_ms = millis();
     } else if (operating_mode == 1) {
@@ -34,6 +39,8 @@ void CmfaEvBattery::set_fake_soh(float mode) {
     if (operating_mode == 2) {
       operating_mode = 0;
       wakeup_started = false;
+      rx_127_b0 = 0;
+      last_bms_rx_ms = 0;
     } else {
       operating_mode = 2;
       sleep_seq_start_ms = millis();
@@ -43,6 +50,8 @@ void CmfaEvBattery::set_fake_soh(float mode) {
     operating_mode = 0;
     if (was_sleeping) {
       wakeup_started = false;
+      rx_127_b0 = 0;
+      last_bms_rx_ms = 0;
     }
   }
 }
@@ -103,42 +112,46 @@ inline String& operator<<(String& str, const T& value) {
 
 String CmfaEvBattery::get_uds_info_html() {
   String content;
-  content.reserve(1000);
+  content.reserve(1300);
 
   String mode_str;
   if (operating_mode == 0) {
-    mode_str = "DRIVE";
+    mode_str = "NORMAL DRIVE (0x43C=0x95)";
   } else if (operating_mode == 1) {
-    mode_str = "WAKE BAL 1 (IDLE)";
+    mode_str = "WAKE BALANCE 1: IDLE (0x3D7=0x2A)";
   } else if (operating_mode == 3) {
-    mode_str = "WAKE BAL 2 (CHARGE-IDLE)";
+    mode_str = "WAKE BALANCE 2: CHARGE-IDLE (0x3D4=98 22)";
   } else {
-    unsigned long s = (millis() - sleep_seq_start_ms) / 1000;
-    bool silent = (millis() - last_bms_rx_ms) > 1500;
-    mode_str = (s < 5) ? ("NVROL (" + String(5 - s) + "s)")
-                       : ("SLEEP (" + String(s - 5) + "s) " + (silent ? "ASLEEP" : "WAIT"));
+    unsigned long sleep_elapsed_s = (millis() - sleep_seq_start_ms) / 1000;
+    bool bms_silent = (millis() - last_bms_rx_ms) > 1500;
+    if (sleep_elapsed_s < 5) {
+      mode_str = "SLEEP BALANCE: NVROL COUNTDOWN (" + String(5 - sleep_elapsed_s) + "s)";
+    } else {
+      mode_str = "SLEEP BALANCE: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
+                 (bms_silent ? "ASLEEP" : "SLEEPING...");
+    }
   }
 
-  // Uses <a> tags instead of <button> so /advanced's DTC button selectors aren't affected, and stays < 850 bytes
   // clang-format off
-  content << "<h4>Mode: " << mode_str << " | Bal (0x912B): " << active_balance_cells << " [" << balance_hex_status << "]</h4>"
-             "<h4>"
-             "<a onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>location.reload())\" style='display:inline-block;padding:8px 12px;border-radius:8px;background:#2e7d32;color:#fff;margin:3px;cursor:pointer'>Drive Mode</a>"
-             "<a onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>location.reload())\" style='display:inline-block;padding:8px 12px;border-radius:8px;background:#1565c0;color:#fff;margin:3px;cursor:pointer'>Wake Balance (1/2)</a>"
-             "<a onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>location.reload())\" style='display:inline-block;padding:8px 12px;border-radius:8px;background:#6a1b9a;color:#fff;margin:3px;cursor:pointer'>Sleep Balance</a>"
-             "</h4>"
-             "<h4>SOC U / Z: " << (soc_u * 0.5f) << "% (" << soc_u << ") / " << (soc_z * 0.5f) << "% (" << soc_z << ")</h4>"
-             "<h4>SOH (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
-             "<h4>Current UDS / CAN: " << (((int32_t)instant_current_raw - 32767) * 25) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
-             "<h4>12V: " << lead_acid_voltage << "mV | SumV (0x9006): " << ((average_voltage_of_cells * 125) / 16) << "mV</h4>"
-             "<h4>Max / Min cell: #" << highest_cell_voltage_number << " / #" << lowest_cell_voltage_number << "</h4>"
-             "<h4>UDS Reg / Dis / Chg: " << (max_regen_power * 250) << " / " << (max_discharge_power * 250) << " / " << (maximum_charge_power * 250) << "W</h4>"
+  content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
+             "<h4>Balancing Switches (0x912B): " << active_balance_cells << " bits active [" << balance_hex_status << "]</h4>"
+             "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>location.reload())\" style='background:#2e7d32;margin:4px'>Normal Drive Mode</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>location.reload())\" style='background:#1565c0;margin:4px'>Cycle Wake Balance (1/2)</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>location.reload())\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button></h4>"
+             "<h4>SOC U (0x9002): " << (soc_u * 0.5f) << "% (raw: " << soc_u << ")</h4>"
+             "<h4>SOC Z (0x9001): " << (soc_z * 0.5f) << "% (raw: " << soc_z << ")</h4>"
+             "<h4>SOH Average (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
+             "<h4>Instant / CAN current: " << (((int32_t)instant_current_raw - 32767) * 25) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
+             "<h4>12V voltage (0x9011): " << lead_acid_voltage << "mV</h4>"
+             "<h4>Highest / Lowest cell: #" << highest_cell_voltage_number << " / #" << lowest_cell_voltage_number << "</h4>"
+             "<h4>Sum of cellvoltages (0x9006): " << ((average_voltage_of_cells * 125) / 16) << "mV</h4>"
+             "<h4>Max regen / dis / chg: " << (max_regen_power * 250) << "W / " << (max_discharge_power * 250) << "W / " << (maximum_charge_power * 250) << "W</h4>"
              "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
-             "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << " / " << cumulative_energy_when_charging << "Wh</h4>"
-             "<h4>Mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << ")</h4>"
-             "<h4>Life time (0x91C1): " << absolute_time_saved << "m (was " << int32_t(initial_absolute_time_saved) << ")</h4>"
-             "<h4>127: 0x" << String(rx_127_b0, HEX) << " | 3D7: 0x" << String(rx_3d7_b0, HEX) << " | 43C: 0x" << String(rx_43c_b0, HEX) << "</h4>"
-             "<h4>3D6 Chg/Dis: " << charge_power_w << " / " << discharge_power_w << "W | 3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : "ACT") << "</h4>";
+             "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
+             "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
+             "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
+             "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
+             "<h4>0x3D6 Broadcast Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : "ACTIVE") << "</h4>";
   // clang-format on
 
   return content;
@@ -349,7 +362,7 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
         }
       }
       active_balance_cells = total_bits;
-      balance_hex_status = (total_bits > 0) ? hex_dump : "OFF";
+      balance_hex_status = (total_bits > 0) ? hex_dump : "ALL OFF";
 
       uint8_t cells = datalayer_battery->info.number_of_cells;
       if (length >= (cells + 7) / 8) {
@@ -530,15 +543,18 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
   }
 
   // MODE 0 (NORMAL DRIVE) & MODE 1 / 3 (WAKE BALANCE)
-  if (!wakeup_started) {
+  // Wait until the BMS actually transmits on CAN (last_bms_rx_ms != 0), and if it is still
+  // stuck in 0x00/0xFF after 3 seconds, automatically re-run the Step 0->1->2 handshake!
+  if (!wakeup_started && last_bms_rx_ms != 0) {
+    wakeup_started = true;
     if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF) {
-      wakeup_started = true;
       wakeup_start_ms = (currentMillis > 5000) ? (currentMillis - 5000) : 0;
-    } else if ((initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX) ||
-               (currentMillis - boot_start_ms >= 500)) {
-      wakeup_started = true;
+    } else {
       wakeup_start_ms = currentMillis;
     }
+  } else if (wakeup_started && (rx_127_b0 == 0x00 || rx_127_b0 == 0xFF) &&
+             (currentMillis - wakeup_start_ms > 3000)) {
+    wakeup_start_ms = currentMillis;  // Restart Step 0 -> Step 1 -> Step 2 handshake
   }
 
   if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
