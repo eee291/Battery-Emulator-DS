@@ -2,7 +2,6 @@
 #define CMFA_EV_BATTERY_H
 #include "../datalayer/datalayer.h"
 #include "../datalayer/datalayer_extended.h"
-#include "CMFA-EV-HTML.h"
 #include "UdsCanBattery.h"
 
 class CmfaEvBattery : public UdsCanBattery {
@@ -24,7 +23,7 @@ class CmfaEvBattery : public UdsCanBattery {
   void handle_incoming_can_frame(CAN_frame rx_frame);
   void update_values();
   void transmit_can(unsigned long currentMillis);
-  String get_uds_info_html();
+  String get_uds_info_html() override;
 
   bool supports_charged_energy() { return true; }
   bool supports_reset_BMS() override { return true; }
@@ -34,14 +33,11 @@ class CmfaEvBattery : public UdsCanBattery {
   void reset_NVROL() override;       // Starts / Stops Sleep Balance Mode (NVROL Sleep)
   void set_factory_mode() override;  // Returns to Normal Drive Mode
 
-  BatteryHtmlRenderer& get_status_renderer() { return renderer; }
-
  protected:
   // Called by UdsCanBattery for every successful PID response.
   uint16_t handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) override;
 
  private:
-  CmfaEvHtmlRenderer renderer;
   DATALAYER_BATTERY_TYPE* datalayer_battery;
   DATALAYER_INFO_CMFAEV* datalayer_cmfa;
   uint8_t battery_index;
