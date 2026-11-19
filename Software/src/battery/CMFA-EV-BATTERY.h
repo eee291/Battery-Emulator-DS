@@ -75,10 +75,10 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_END_OF_CHARGE_FLAG = 0x9019;
   static const int PID_POLL_INTERLOCK_FLAG = 0x901A;
   static const int PID_POLL_BATTERY_IDENTIFICATION = 0x901B;
-  static const int PID_POLL_100MS_CURRENT = 0x925D;        //Same as on Zoe?
-  static const int PID_POLL_TEMPORISATION = 0x9281;        //Same as on Zoe?
-  static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;       //Dacia Spring Pack Mileage ((val & 0x7FFFFFFF) >> 5) -> 0x3D4 B0..2
-  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x91C1;  //Dacia Spring Pack Life Time -> 0x3D4 B3..5
+  static const int PID_POLL_100MS_CURRENT = 0x925D;
+  static const int PID_POLL_TEMPORISATION = 0x9281;
+  static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;       // Dacia Spring Pack Mileage ((val & 0x7FFFFFFF) >> 5) -> 0x3D4 B0..2
+  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x91C1;  // Dacia Spring Pack Life Time -> 0x3D4 B3..5
   static const int PID_POLL_CELL_1 = 0x9021;
   static const int PID_POLL_CELL_2 = 0x9022;
   static const int PID_POLL_CELL_3 = 0x9023;
@@ -165,7 +165,7 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING = 0x9245;
   static const int PID_POLL_CUMULATIVE_ENERGY_IN_REGEN = 0x9247;
 
-  static const int PID_POLL_BALANCE_CAPACITY_TOTAL = 0x924F;  //Same as on Zoe?
+  static const int PID_POLL_BALANCE_CAPACITY_TOTAL = 0x924F;
   static const int PID_POLL_BALANCE_TIME_TOTAL = 0x9250;
   static const int PID_POLL_BALANCE_CAPACITY_SLEEP = 0x9251;
   static const int PID_POLL_BALANCE_TIME_SLEEP = 0x9252;
@@ -238,6 +238,7 @@ class CmfaEvBattery : public UdsCanBattery {
                         .ID = 0x442,
                         .data = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10}};
   CAN_frame CMFA_443 = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x443, .data = {0x00, 0x2D, 0x00}};
+  CAN_frame CMFA_500 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x500, .data = {0x00, 0xCE, 0x6F, 0x38, 0x03}};
   CAN_frame CMFA_511 = {.FD = false,
                         .ext_ID = false,
                         .DLC = 7,
@@ -258,7 +259,7 @@ class CmfaEvBattery : public UdsCanBattery {
   uint8_t rx_3d7_b0 = 0;
   uint8_t rx_43c_b0 = 0;
 
-  // Balance & Operating modes: 0 = Normal Drive, 1 = Wake Balance 1, 2 = Sleep Balance, 3 = Wake Balance 2
+  // Balance & Operating modes: 0 = Normal Drive, 1 = Wake Balance 1 (Idle), 2 = Sleep Balance, 3 = Wake Balance 2 (Charge-Idle)
   uint8_t operating_mode = 0;
   unsigned long sleep_seq_start_ms = 0;
   unsigned long last_bms_rx_ms = 0;
@@ -292,12 +293,12 @@ class CmfaEvBattery : public UdsCanBattery {
   uint32_t initial_pack_time_life = UINT32_MAX;
   uint32_t initial_absolute_time_saved = UINT32_MAX;
   uint16_t soh_average = 10000;
-  int32_t balance_capacity_total = 0;  // 1/1024 Ah
-  int32_t balance_time_total = 0;      // 1/1024 h
-  int32_t balance_capacity_sleep = 0;  // 1/1024 Ah
-  int32_t balance_time_sleep = 0;      // 1/1024 h
-  int32_t balance_capacity_wake = 0;   // 1/1024 Ah
-  int32_t balance_time_wake = 0;       // 1/1024 h
+  int32_t balance_capacity_total = 0;
+  int32_t balance_time_total = 0;
+  int32_t balance_capacity_sleep = 0;
+  int32_t balance_time_sleep = 0;
+  int32_t balance_capacity_wake = 0;
+  int32_t balance_time_wake = 0;
   int32_t initial_balance_capacity_total = INT32_MIN;
   int32_t initial_balance_time_total = INT32_MIN;
   int32_t initial_balance_capacity_sleep = INT32_MIN;
@@ -305,7 +306,7 @@ class CmfaEvBattery : public UdsCanBattery {
   int32_t initial_balance_capacity_wake = INT32_MIN;
   int32_t initial_balance_time_wake = INT32_MIN;
   uint8_t bms_state = 0;
-  uint8_t temporisation = 0xFF;  // 0xFF until the DID has been read at least once
+  uint8_t temporisation = 0xFF;
 
   uint8_t counter_10ms = 0;
   uint8_t content_125[16] = {0x07, 0x0C, 0x01, 0x06, 0x0B, 0x00, 0x05, 0x0A,
@@ -315,11 +316,11 @@ class CmfaEvBattery : public UdsCanBattery {
   unsigned long previousMillis100ms = 0;
   unsigned long previousMillis10ms = 0;
 
-  static const int MAXSOC = 9000;  //90.00 Raw SOC displays this value when battery is at 100%
-  static const int MINSOC = 500;   //5.00 Raw SOC displays this value when battery is at 0%
+  static const int MAXSOC = 9000;
+  static const int MINSOC = 500;
 
-  uint8_t heartbeat = 0;   //Alternates between 0x55 and 0xAA every 5th frame
-  uint8_t heartbeat2 = 0;  //Alternates between 0x55 and 0xAA every 5th frame
+  uint8_t heartbeat = 0;
+  uint8_t heartbeat2 = 0;
   uint32_t SOC_raw = 20000;
   uint16_t SOH = 99;
   int16_t current_raw = 2000;
