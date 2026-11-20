@@ -33,7 +33,6 @@ void CmfaEvBattery::set_fake_soh(float mode) {
   } else if (cmd == 2) {
     operating_mode = 2;
     sleep_seq_start_ms = millis();
-    // Immediately zero allowed charge/discharge power when entering Sleep Mode
     charge_power_w = 0;
     discharge_power_w = 0;
   } else {
@@ -238,17 +237,30 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     case PID_REQ_CAN_901F: s_req_can_901f = (uint8_t)value; break;
     case PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING: cumulative_energy_when_discharging = value; break;
     case PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING: cumulative_energy_when_charging = value; break;
-    case PID_POLL_PACK_TIME_LIFE:
-      pack_time_life = (value & 0x7FFFFFFFu) >> 5;
-      if (initial_pack_time_life == UINT32_MAX) initial_pack_time_life = pack_time_life;
-      if (pack_time_life == 0) pack_time_life = 27005;
+    case PID_POLL_PACK_TIME_LIFE: {
+      uint32_t rx_km = (value & 0x7FFFFFFFu) >> 5;
+      if (initial_pack_time_life == UINT32_MAX || (initial_pack_time_life == 0 && rx_km > 0)) {
+        initial_pack_time_life = rx_km;
+      }
+      if (rx_km > 0) {
+        pack_time_life = rx_km;
+      } else if (pack_time_life == 0) {
+        pack_time_life = 27005;
+      }
       break;
-    case PID_POLL_ABSOLUTE_TIME_SAVED:
-      absolute_time_saved = value & 0xFFFFFFu;
-      if (initial_absolute_time_saved == UINT32_MAX) initial_absolute_time_saved = absolute_time_saved;
-      // If BMS starts at 0m (cold 12V boot), start counting from 1m so you can track exact runtime on the emulator!
-      if (absolute_time_saved == 0) absolute_time_saved = 1;
+    }
+    case PID_POLL_ABSOLUTE_TIME_SAVED: {
+      uint32_t rx_min = value & 0xFFFFFFu;
+      if (initial_absolute_time_saved == UINT32_MAX || (initial_absolute_time_saved == 0 && rx_min > 0)) {
+        initial_absolute_time_saved = rx_min;
+      }
+      if (rx_min > absolute_time_saved) {
+        absolute_time_saved = rx_min;
+      } else if (absolute_time_saved == 0) {
+        absolute_time_saved = 1;
+      }
       break;
+    }
     case PID_POLL_BALANCE_SWITCHES: {
       uint8_t total_bits = 0;
       String hex_dump = "";
