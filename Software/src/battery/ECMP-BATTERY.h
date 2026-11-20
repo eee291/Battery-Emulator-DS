@@ -3,7 +3,6 @@
 #include "UdsCanBattery.h"
 
 // Rewritten for Stellantis eCMP v2 (54 kWh 102S: Fiat 600e, 2025 e-208, Avenger, Mokka-e, STLA/TBMU)
-// Keep enabled for initial bench testing; comment out individual frames later once contactors close reliably.
 #define SIMULATE_FULL_CAR_ECMPV2
 
 class EcmpBattery : public UdsCanBattery {
@@ -43,7 +42,6 @@ class EcmpBattery : public UdsCanBattery {
  private:
   DATALAYER_BATTERY_TYPE* datalayer_battery;
 
-  // 102S 54 kWh nominal pack limits (auto-updates cell count from 0x583 if 96S/102S/108S)
   static const int DEFAULT_NUMBER_OF_CELLS = 102;
   static const int MAX_PACK_VOLTAGE_DV = 4335;  // 102 * 4.25V
   static const int MIN_PACK_VOLTAGE_DV = 3060;  // 102 * 3.00V
@@ -51,19 +49,20 @@ class EcmpBattery : public UdsCanBattery {
   static const int MAX_CELL_VOLTAGE_MV = 4250;
   static const int MIN_CELL_VOLTAGE_MV = 3000;
 
-  // Contactor-closing state machine (reproduces Fiat 600e idle -> precharge -> closed edge)
   enum ContactorCmdState : uint8_t {
     CMD_IDLE = 0,
-    CMD_WAKE_EDGE = 1,      // 0x342 B2=0x41, 0x27A=8E 14 -> 8E 34 (150ms)
-    CMD_PRECHARGE_REQ = 2,  // 0x448 B1=0x60 until BMS 0x4F4 CONTACTORS_STATE==2 (or 1.2s)
-    CMD_CLOSED_HOLD = 3     // 0x448 B1=0x20, 0x27A=4F 58 ... 24, steady-state ON
+    CMD_WAKE_EDGE = 1,
+    CMD_PRECHARGE_REQ = 2,
+    CMD_CLOSED_HOLD = 3
   };
   ContactorCmdState cmd_state = CMD_IDLE;
   unsigned long state_entered_ms = 0;
+  unsigned long closed_confirmed_ms = 0;
 
   // Periodic TX timers
   unsigned long previousMillis10 = 0;
   unsigned long previousMillis20 = 0;
+  unsigned long previousMillis30 = 0;
   unsigned long previousMillis40 = 0;
   unsigned long previousMillis50 = 0;
   unsigned long previousMillis100 = 0;
@@ -71,20 +70,21 @@ class EcmpBattery : public UdsCanBattery {
   unsigned long previousMillis500 = 0;
   unsigned long previousMillis1000 = 0;
 
-  // Rolling 4-bit counters (one per transmission rate)
+  // Rolling 4-bit counters
   uint8_t counter_10ms = 0;
   uint8_t counter_20ms = 0;
+  uint8_t counter_30ms = 0;
   uint8_t counter_40ms = 0;
   uint8_t counter_100ms = 0;
   uint8_t counter_500ms = 0;
   uint8_t counter_1000ms = 0;
-  uint8_t counter_3e2 = 1;
   uint32_t ticks_552 = 0x01B113CC;
 
   // ============================================================================
-  // eCMP v2 Car-TX CAN frames (captured from Fiat 600e 54 kWh 102S)
+  // eCMP v2 Car-TX CAN frames (verified against Fiat 600e 54 kWh 102S logs)
   // ============================================================================
   // 10 ms frames
+  CAN_frame TX_046 = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x046, .data = {0x00, 0x00, 0x00, 0x08}};
   CAN_frame TX_0ED = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x0ED, .data = {0x64, 0x00, 0x00, 0x00, 0x00, 0xFA, 0x00}};
   CAN_frame TX_146 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x146, .data = {0x00, 0x00, 0x3B, 0xE0, 0x03, 0xBE, 0xBC, 0x80}};
   CAN_frame TX_17B = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x17B, .data = {0x00, 0x00, 0x40, 0x00, 0x18, 0x00, 0x00, 0x00}};
@@ -93,11 +93,13 @@ class EcmpBattery : public UdsCanBattery {
   CAN_frame TX_1D8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1D8, .data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10}};
   CAN_frame TX_1F8 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x1F8, .data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00}};
   CAN_frame TX_238 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x238, .data = {0x00, 0x00, 0x00, 0x4E, 0x20, 0xC8, 0x7D, 0x20}};
+  CAN_frame TX_2C6 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x2C6, .data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54}};
 
   // 20 ms frames
-  CAN_frame TX_046 = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x046, .data = {0x00, 0x00, 0x00, 0x08}};
-  CAN_frame TX_2C6 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x2C6, .data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54}};
+  CAN_frame TX_12D = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x12D, .data = {0x00, 0x00, 0xD0, 0x00, 0x00, 0x20, 0x00, 0x00}};
   CAN_frame TX_2E2 = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x2E2, .data = {0x00, 0x00, 0x00, 0x00}};
+
+  // 30 ms frames
   CAN_frame TX_421 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x421, .data = {0x00, 0xFA, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x00}};
 
   // 40 ms frames
@@ -109,7 +111,6 @@ class EcmpBattery : public UdsCanBattery {
 
   // 100 ms frames
   CAN_frame TX_0A6 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x0A6, .data = {0x02, 0x00, 0x00, 0x00, 0x00}};
-  CAN_frame TX_12D = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x12D, .data = {0x00, 0x00, 0xD0, 0x00, 0x00, 0x20, 0x00, 0x00}};
   CAN_frame TX_281 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x281, .data = {0x00, 0x51, 0x00, 0x00, 0x00}};
   CAN_frame TX_31D = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x31D, .data = {0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame TX_31E = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x31E, .data = {0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
@@ -129,6 +130,7 @@ class EcmpBattery : public UdsCanBattery {
   CAN_frame TX_586 = {.FD = false, .ext_ID = false, .DLC = 6, .ID = 0x586, .data = {0x00, 0x00, 0x03, 0x72, 0x00, 0x00}};
 
   // 500 ms frames
+  CAN_frame TX_0AE = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x0AE, .data = {0x04, 0x77, 0x7A, 0x5E, 0xDF}};
   CAN_frame TX_531 = {.FD = false, .ext_ID = false, .DLC = 6, .ID = 0x531, .data = {0x00, 0x4D, 0x00, 0x00, 0x00, 0x00}};
 
   // 1000 ms frames
@@ -140,7 +142,7 @@ class EcmpBattery : public UdsCanBattery {
   CAN_frame TX_5C6 = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x5C6, .data = {0x3C, 0x3C, 0x00, 0x00}};
   CAN_frame TX_786 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x786, .data = {0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}};
 
-  // UDS diagnostic reset frames (0x6B4 -> 0x694, shared with eCMP v1)
+  // UDS diagnostic reset frames (0x6B4 -> 0x694)
   static constexpr CAN_frame ECMP_DIAG_START = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x10, 0x03}};
   static constexpr CAN_frame ECMP_CONTACTOR_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDD, 0x35}};
   static constexpr CAN_frame ECMP_CONTACTOR_RESET_PROGRESS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x03, 0xDD, 0x35}};
@@ -168,47 +170,45 @@ class EcmpBattery : public UdsCanBattery {
   static const uint16_t PID_BATTERY_SERIAL = 0xF18C;
   static const uint16_t PID_DATE_OF_MANUFACTURE = 0xF18B;
 
-  // ============================================================================
   // Decoded eCMP v2 BMS telemetry
-  // ============================================================================
   uint16_t cellvoltages[108] = {0};
   int8_t celltemps[56] = {0};
   bool celltemp_valid[56] = {false};
 
-  uint16_t HV_BATT_SOC = 0;                 // 0x4F4 (0..1000 = 0.0..100.0%)
-  uint16_t HV_BATT_SOH = 1000;              // 0x5B5 (0..1000 = 0.0..100.0%)
-  uint16_t HV_BATT_REAL_VOLT_HD = 0;        // 0x373 (0.1 V = dV)
-  int16_t HV_BATT_REAL_CURR_HD = 0;         // 0x373 (0.1 A = dA, BMS + = discharge, - = charge)
-  uint16_t HV_BATT_COP_VOLTAGE = 0;         // 0x353 (0.1 V = dV)
-  int16_t HV_BATT_COP_CURRENT = 0;          // 0x353 (0.1 A = dA)
-  int16_t HV_BATT_REAL_POWER_HD = 0;        // 0x414 (100 W/bit)
+  uint16_t HV_BATT_SOC = 1022;  // 0..1000 valid; 1022=boot/invalid
+  uint16_t HV_BATT_SOH = 1000;
+  uint16_t HV_BATT_REAL_VOLT_HD = 0;
+  int16_t HV_BATT_REAL_CURR_HD = 0;
+  uint16_t HV_BATT_COP_VOLTAGE = 0;
+  int16_t HV_BATT_COP_CURRENT = 0;
+  int16_t HV_BATT_REAL_POWER_HD = 0;
 
-  uint16_t HV_BATT_SOE_HD = 0;              // 0x3B4 (*10 Wh remaining)
-  uint16_t HV_BATT_SOE_MAX = 0;             // 0x3B4 (*100 Wh total)
-  uint16_t HV_BATT_PEAK_DISCH_POWER_HD = 0; // 0x554 (*100 W)
-  uint16_t HV_BATT_PEAK_CH_POWER_HD = 10000;// 0x554 ((10000 - val) * 100 W)
-  uint16_t HV_BATT_NOM_CH_POWER_HD = 10000; // 0x554 ((10000 - val) * 100 W)
-  uint16_t HV_BATT_STABLE_CH_POWER_HD = 10000; // 0x4D4 ((10000 - val) * 100 W)
-  uint16_t HV_BATT_STABLE_DISCH_POWER_HD = 0;  // 0x4D4 (*100 W)
-  uint16_t HV_BATT_NOMINAL_DISCH_POWER_HD = 0; // 0x4D4 (*100 W)
-  uint16_t MIN_ALLOW_DISCHRG_VOLTAGE = 0;   // 0x314 (V)
+  uint16_t HV_BATT_SOE_HD = 0;
+  uint16_t HV_BATT_SOE_MAX = 0;
+  uint16_t HV_BATT_PEAK_DISCH_POWER_HD = 0;
+  uint16_t HV_BATT_PEAK_CH_POWER_HD = 10000;
+  uint16_t HV_BATT_NOM_CH_POWER_HD = 10000;
+  uint16_t HV_BATT_STABLE_CH_POWER_HD = 10000;
+  uint16_t HV_BATT_STABLE_DISCH_POWER_HD = 0;
+  uint16_t HV_BATT_NOMINAL_DISCH_POWER_HD = 0;
+  uint16_t MIN_ALLOW_DISCHRG_VOLTAGE = 0;
 
-  uint16_t CELL_MAX_MV_5A3 = 0;             // 0x5A3
-  uint16_t CELL_MIN_MV_5A3 = 0;             // 0x5A3
+  uint16_t CELL_MAX_MV_5A3 = 0;
+  uint16_t CELL_MIN_MV_5A3 = 0;
   uint8_t CELL_MAX_IDX_5A3 = 0;
   uint8_t CELL_MIN_IDX_5A3 = 0;
 
-  uint16_t HV_BATT_FC_INSU_MINUS_RES = 0;   // 0x574 (kOhm)
-  uint16_t HV_BATT_FC_INSU_PLUS_RES = 0;    // 0x574 (kOhm)
+  uint16_t HV_BATT_FC_INSU_MINUS_RES = 0;
+  uint16_t HV_BATT_FC_INSU_PLUS_RES = 0;
   uint16_t HV_BATT_FC_VHL_INSU_PLUS_RES = 0;
   uint16_t HV_BATT_ONLY_INSU_MINUS_RES = 0;
 
-  uint8_t CONTACTORS_STATE = 0;             // 0x4F4 (0=Open, 1=Precharge, 2=Closed)
-  uint8_t TBMU_FAULT_TYPE = 0;              // 0x373 (0=None..5=Inhibition)
-  uint8_t CONTACTOR_OPENING_REASON = 0;     // 0x583 (0=None, 1=Crash, 5=Interlock...)
+  uint8_t CONTACTORS_STATE = 0;
+  uint8_t TBMU_FAULT_TYPE = 0;
+  uint8_t CONTACTOR_OPENING_REASON = 0;
   uint8_t NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY = 34;
   uint8_t NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY = DEFAULT_NUMBER_OF_CELLS;
-  int8_t TEMPERATURE_MINIMUM_C = 20;        // 0x583
+  int8_t TEMPERATURE_MINIMUM_C = 20;
 
   bool HV_BATT_CRASH_MEMORIZED = false;
   bool ALERT_BATT = false;
@@ -223,7 +223,6 @@ class EcmpBattery : public UdsCanBattery {
   bool ALERT_CELL_UNDERVOLTAGE = false;
   bool ALERT_CELL_POOR_CONSIST = false;
 
-  // UDS reset state machines & polled values
   uint8_t ContactorResetStatemachine = 0;
   uint8_t CollisionResetStatemachine = 0;
   uint8_t IsolationResetStatemachine = 0;

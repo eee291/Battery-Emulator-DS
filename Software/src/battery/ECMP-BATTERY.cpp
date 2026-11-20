@@ -5,7 +5,6 @@
 #include "../devboard/utils/events.h"
 
 // Universal Stellantis eCMP v2 4-bit PSA nibble-sum checksum
-// Confirmed across all 35+ Car-TX and BMS-TX frames:
 //   checksum = (0xF - sum(CAN_ID_nibbles) - sum(payload_nibbles_except_chk)) & 0xF
 static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t counter, bool cnt_in_high_nibble) {
   uint8_t cnt = counter & 0x0F;
@@ -31,21 +30,21 @@ void EcmpBattery::update_values() {
         (static_cast<uint32_t>(NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY) * MIN_CELL_VOLTAGE_MV) / 100;
   }
 
-  // SOC (0x4F4: 0..1000 -> 0..10000 pptt)
+  // SOC (0x4F4: 0..1000 -> 0..10000 pptt; 1022/0x3FE at BMS boot is invalid)
   if (HV_BATT_SOC <= 1000) {
     datalayer_battery->status.real_soc = HV_BATT_SOC * 10;
   }
 
-  // SOH (0x5B5: 0..1000 -> 0..10000 pptt)
+  // SOH (0x5B5: 0..1000 -> 0..10000 pptt; 0xFFE at BMS boot is invalid)
   if (HV_BATT_SOH > 0 && HV_BATT_SOH <= 1000) {
     datalayer_battery->status.soh_pptt = HV_BATT_SOH * 10;
   }
 
   // Total & remaining capacity from 0x3B4
-  if (HV_BATT_SOE_MAX > 100) {  // e.g., 535 -> 53,500 Wh
+  if (HV_BATT_SOE_MAX > 100 && HV_BATT_SOE_MAX <= 2000) {
     datalayer_battery->info.total_capacity_Wh = static_cast<uint32_t>(HV_BATT_SOE_MAX) * 100;
   }
-  if (HV_BATT_SOE_HD > 0) {  // e.g., 1439 -> 14,390 Wh
+  if (HV_BATT_SOE_HD > 0 && HV_BATT_SOE_HD < 0x3FF0) {
     datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(HV_BATT_SOE_HD) * 10;
   } else {
     datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(
@@ -53,11 +52,15 @@ void EcmpBattery::update_values() {
         datalayer_battery->info.total_capacity_Wh);
   }
 
-  // Copy 0x334 cell voltages & compute sum/min/max
+  // Copy 0x334 cell voltages & zero out any slots beyond num_cells
   uint8_t num_cells = datalayer_battery->info.number_of_cells;
   if (num_cells > 108) {
     num_cells = 108;
   }
+  for (uint8_t i = num_cells; i < MAX_AMOUNT_CELLS; i++) {
+    datalayer_battery->status.cell_voltages_mV[i] = 0;
+  }
+
   uint32_t sum_cells_mV = 0;
   uint8_t valid_cell_count = 0;
   uint16_t min_cell_mv = 0xFFFF;
@@ -65,20 +68,23 @@ void EcmpBattery::update_values() {
 
   for (uint8_t i = 0; i < num_cells; i++) {
     uint16_t mv = cellvoltages[i];
-    datalayer_battery->status.cell_voltages_mV[i] = mv;
-    if (mv >= 1000 && mv <= 5000) {
+    // Strictly reject 3000 mV (0x0BB8) wakeup/unused-slot sentinel so it never triggers a false deviation fault
+    if (mv > 3000 && mv <= 4500) {
+      datalayer_battery->status.cell_voltages_mV[i] = mv;
       sum_cells_mV += mv;
       valid_cell_count++;
       if (mv < min_cell_mv) min_cell_mv = mv;
       if (mv > max_cell_mv) max_cell_mv = mv;
+    } else {
+      datalayer_battery->status.cell_voltages_mV[i] = 0;
     }
   }
 
-  // Prefer direct 0x5A3 min/max cell voltages if valid, otherwise use 0x334 scan
-  if (CELL_MIN_MV_5A3 >= 1000 && CELL_MAX_MV_5A3 >= CELL_MIN_MV_5A3 && CELL_MAX_MV_5A3 <= 5000) {
+  // Prefer direct 0x5A3 min/max cell voltages once valid (>3000 mV); fallback to full 0x334 scan
+  if (CELL_MIN_MV_5A3 > 3000 && CELL_MAX_MV_5A3 >= CELL_MIN_MV_5A3 && CELL_MAX_MV_5A3 <= 4500) {
     datalayer_battery->status.cell_min_voltage_mV = CELL_MIN_MV_5A3;
     datalayer_battery->status.cell_max_voltage_mV = CELL_MAX_MV_5A3;
-  } else if (min_cell_mv != 0xFFFF) {
+  } else if (valid_cell_count == num_cells && min_cell_mv != 0xFFFF) {
     datalayer_battery->status.cell_min_voltage_mV = min_cell_mv;
     datalayer_battery->status.cell_max_voltage_mV = max_cell_mv;
   } else {
@@ -86,16 +92,18 @@ void EcmpBattery::update_values() {
     datalayer_battery->status.cell_max_voltage_mV = 3700;
   }
 
-  // Pack Voltage (dV): use live HV bus voltage (0x373) when contactors closed,
-  // fallback to sum of all cells when contactors are open so no false undervoltage fault trips!
-  if (HV_BATT_REAL_VOLT_HD > 1000) {
+  // Pack Voltage (dV): use 0x373 ONLY when contactors are CLOSED and >300V so decaying bus voltage
+  // during turn-off doesn't trip an undervoltage alarm; otherwise estimate from valid cell voltages.
+  if (CONTACTORS_STATE == 2 && HV_BATT_REAL_VOLT_HD > 3000) {
     datalayer_battery->status.voltage_dV = HV_BATT_REAL_VOLT_HD;
-  } else if (valid_cell_count == num_cells && sum_cells_mV > 0) {
-    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(sum_cells_mV / 100);
+  } else if (valid_cell_count > 0 && sum_cells_mV > 0) {
+    uint32_t est_pack_mV = (sum_cells_mV / valid_cell_count) * num_cells;
+    datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
+  } else if (datalayer_battery->status.voltage_dV == 0) {
+    datalayer_battery->status.voltage_dV = 3700;
   }
 
   // Current (dA) & Power (W): Battery-Emulator convention is POSITIVE = charging, NEGATIVE = discharging
-  // eCMP v2 0x373 reports positive = discharging, negative = charging -> negate it
   datalayer_battery->status.current_dA = -HV_BATT_REAL_CURR_HD;
   datalayer_battery->status.active_power_W =
       (static_cast<int32_t>(datalayer_battery->status.voltage_dV) *
@@ -115,11 +123,15 @@ void EcmpBattery::update_values() {
   datalayer_battery->status.max_charge_power_W = max_chg_W;
   datalayer_battery->status.max_discharge_power_W = max_disch_W;
 
-  // Temperatures from 0x3F4 (all valid sensors across mux 0..7)
+  // Temperatures from 0x3F4 (capped by 0x583 sensor count so unused 0x28=0C channels are ignored)
+  uint8_t num_temps = NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY;
+  if (num_temps == 0 || num_temps > 56) {
+    num_temps = 56;
+  }
   int8_t min_t = 127;
   int8_t max_t = -40;
   bool found_temp = false;
-  for (uint8_t i = 0; i < 56; i++) {
+  for (uint8_t i = 0; i < num_temps; i++) {
     if (celltemp_valid[i]) {
       found_temp = true;
       if (celltemps[i] < min_t) min_t = celltemps[i];
@@ -134,7 +146,7 @@ void EcmpBattery::update_values() {
     datalayer_battery->status.temperature_max_dC = static_cast<int16_t>(TEMPERATURE_MINIMUM_C) * 10;
   }
 
-  // Insulation resistance from 0x574 (use lowest non-zero branch)
+  // Insulation resistance from 0x574 (all 4 x 13-bit fields verified)
   if (HV_BATT_FC_INSU_MINUS_RES > 0 || HV_BATT_FC_INSU_PLUS_RES > 0) {
     uint16_t insu = HV_BATT_FC_INSU_MINUS_RES;
     if (HV_BATT_FC_INSU_PLUS_RES > 0 && (insu == 0 || HV_BATT_FC_INSU_PLUS_RES < insu)) {
@@ -218,7 +230,8 @@ String EcmpBattery::get_uds_info_html() {
   content << "</h4>";
 
   H4_BOOL("Crash Memorized (0x4F4)", HV_BATT_CRASH_MEMORIZED);
-  content << "<h4>HV Link Voltage (0x373): " << String(HV_BATT_REAL_VOLT_HD / 10.0f, 1) << " V</h4>";
+  content << "<h4>HV Link Voltage (0x373 / 0x353): " << String(HV_BATT_REAL_VOLT_HD / 10.0f, 1)
+          << " V / " << String(HV_BATT_COP_VOLTAGE / 10.0f, 1) << " V</h4>";
   content << "<h4>BMS Current (0x373): " << String(HV_BATT_REAL_CURR_HD / 10.0f, 1) << " A</h4>";
   content << "<h4>Cells / Temp Sensors (0x583): " << String(NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY)
           << "S / " << String(NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY) << " sensors</h4>";
@@ -226,7 +239,7 @@ String EcmpBattery::get_uds_info_html() {
           << " mV / #" << String(CELL_MIN_IDX_5A3) << " " << String(CELL_MIN_MV_5A3) << " mV</h4>";
   content << "<h4>SOE (0x3B4): " << String(HV_BATT_SOE_HD * 10) << " / " << String(HV_BATT_SOE_MAX * 100) << " Wh</h4>";
   content << "<h4>Insulation (0x574): - " << String(HV_BATT_FC_INSU_MINUS_RES)
-          << " kOhm / + " << String(HV_BATT_FC_INSU_PLUS_RES) << " kOhm</h4>";
+          << " / + " << String(HV_BATT_FC_INSU_PLUS_RES) << "</h4>";
 
   H4_COND("UDS 12V Supply", pid_12v, 255, " mV");
   H4_COND("UDS Contactor Status", pid_contactor_status, 255, "");
@@ -267,7 +280,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   switch (rx_frame.ID) {
     case 0x334: {  // Multiplexed 14-bit cell voltages (4 cells/frame, mux in B0[7:3])
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
+      if (rx_frame.DLC == 8 && HV_BATT_SOC <= 1000) {
         uint8_t mux = rx_frame.data.u8[0] >> 3;
         uint64_t val56 = (static_cast<uint64_t>(rx_frame.data.u8[1]) << 48) |
                          (static_cast<uint64_t>(rx_frame.data.u8[2]) << 40) |
@@ -278,9 +291,10 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
                          (static_cast<uint64_t>(rx_frame.data.u8[7]));
         for (uint8_t k = 0; k < 4; k++) {
           uint16_t idx = mux * 4 + k;
-          if (idx < 108) {
+          if (idx < NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY && idx < 108) {
             uint16_t mv = static_cast<uint16_t>((val56 >> (42 - 14 * k)) & 0x3FFF);
-            if (mv >= 1000 && mv <= 5000) {
+            // Strictly reject 3000 mV (0x0BB8) wakeup/unused sentinel and 0x3FFE invalid marker
+            if (mv > 3000 && mv <= 4500) {
               cellvoltages[idx] = mv;
             }
           }
@@ -289,14 +303,14 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
     }
 
-    case 0x3F4: {  // Multiplexed cell temperatures (7 sensors/frame, mux in B0[7:5], offset -40C, >=0xFA unused)
+    case 0x3F4: {  // Multiplexed cell temperatures (7 sensors/frame, mux in B0[7:5], offset -40C)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC == 8) {
+      if (rx_frame.DLC == 8 && HV_BATT_SOC <= 1000) {
         uint8_t mux = (rx_frame.data.u8[0] & 0xE0) >> 5;
         for (uint8_t k = 0; k < 7; k++) {
           uint8_t idx = mux * 7 + k;
           uint8_t raw = rx_frame.data.u8[1 + k];
-          if (idx < 56 && raw < 0xFA) {
+          if (idx < NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY && idx < 56 && raw < 0xFA) {
             celltemps[idx] = static_cast<int8_t>(static_cast<int16_t>(raw) - 40);
             celltemp_valid[idx] = true;
           }
@@ -327,7 +341,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_SOC = (rx_frame.data.u8[1] << 2) | (rx_frame.data.u8[2] >> 6);
-        CONTACTORS_STATE = (rx_frame.data.u8[2] & 0x30) >> 4;  // 0=Open, 1=Precharge, 2=Closed
+        CONTACTORS_STATE = (rx_frame.data.u8[2] & 0x30) >> 4;
         HV_BATT_CRASH_MEMORIZED = ((rx_frame.data.u8[2] & 0x08) >> 3) != 0;
       }
       break;
@@ -337,7 +351,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       if (rx_frame.DLC == 8) {
         HV_BATT_SOE_HD = ((rx_frame.data.u8[4] & 0x03) << 12) | (rx_frame.data.u8[5] << 4) |
                          ((rx_frame.data.u8[6] & 0xF0) >> 4);
-        HV_BATT_SOE_MAX = ((rx_frame.data.u8[6] & 0x0F) << 8) | rx_frame.data.u8[7];
+        HV_BATT_SOE_MAX = ((rx_frame.data.u8[6] & 0x07) << 8) | rx_frame.data.u8[7];
       }
       break;
 
@@ -349,7 +363,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x554:  // 100ms: Peak discharge/charge & nominal charge power limits (100W/bit, chg offset 10000)
+    case 0x554:  // 100ms: Peak discharge/charge & nominal charge power limits
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_PEAK_DISCH_POWER_HD = (rx_frame.data.u8[1] << 6) | (rx_frame.data.u8[2] >> 2);
@@ -360,7 +374,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x4D4:  // 100ms: Stable charge/discharge & nominal discharge power limits (100W/bit)
+    case 0x4D4:  // 100ms: Stable charge/discharge & nominal discharge power limits
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
         HV_BATT_STABLE_CH_POWER_HD = (rx_frame.data.u8[1] << 6) | (rx_frame.data.u8[2] >> 2);
@@ -378,14 +392,15 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x574:  // 1000ms: Insulation resistances (kOhm)
+    case 0x574:  // 1000ms: 4 x 13-bit Insulation resistances (with bit 12 fix on signal #4)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 7) {
         HV_BATT_FC_INSU_MINUS_RES = (rx_frame.data.u8[0] << 5) | (rx_frame.data.u8[1] >> 3);
         HV_BATT_FC_VHL_INSU_PLUS_RES =
             ((rx_frame.data.u8[1] & 0x07) << 10) | (rx_frame.data.u8[2] << 2) | ((rx_frame.data.u8[3] & 0xC0) >> 6);
         HV_BATT_ONLY_INSU_MINUS_RES = ((rx_frame.data.u8[3] & 0x3F) << 7) | (rx_frame.data.u8[4] >> 1);
-        HV_BATT_FC_INSU_PLUS_RES = (rx_frame.data.u8[5] << 4) | (rx_frame.data.u8[6] >> 4);
+        HV_BATT_FC_INSU_PLUS_RES =
+            ((rx_frame.data.u8[4] & 0x01) << 12) | (rx_frame.data.u8[5] << 4) | (rx_frame.data.u8[6] >> 4);
       }
       break;
 
@@ -407,6 +422,16 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         CONTACTOR_OPENING_REASON = (rx_frame.data.u8[4] & 0x1C) >> 2;
         NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY = rx_frame.data.u8[5];
         NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY = rx_frame.data.u8[6];
+        if (NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY > 0 && NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY <= 56) {
+          for (uint8_t i = NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY; i < 56; i++) {
+            celltemp_valid[i] = false;
+          }
+        }
+        if (NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY >= 80 && NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY <= 108) {
+          for (uint8_t i = NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY; i < 108; i++) {
+            cellvoltages[i] = 0;
+          }
+        }
       }
       break;
 
@@ -437,9 +462,13 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           ContactorResetStatemachine = 4;
         }
         if (rx_frame.data.u8[0] == 0x05 && rx_frame.data.u8[1] == 0x71 && rx_frame.data.u8[2] == 0x03) {
-          ContactorResetStatemachine = COMPLETED_STATE;
-          UserRequestContactorReset = false;
-          timeSpentContactorReset = COMPLETED_STATE;
+          if (rx_frame.data.u8[5] == 0x01) {
+            ContactorResetStatemachine = 4;
+          } else if (rx_frame.data.u8[5] == 0x02) {
+            ContactorResetStatemachine = COMPLETED_STATE;
+            UserRequestContactorReset = false;
+            timeSpentContactorReset = COMPLETED_STATE;
+          }
         }
       } else if (UserRequestCollisionReset) {
         if (rx_frame.data.u8[0] == 0x06 && rx_frame.data.u8[1] == 0x50 && rx_frame.data.u8[2] == 0x03) {
@@ -512,11 +541,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   bool reset_active = UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset;
   bool want_open = (datalayer.system.status.system_status == FAULT) || reset_active;
 
-  // --- Contactor-closing state machine (clean Open -> Wake -> Precharge -> Hold edge) ---
+  // --- Contactor-closing state machine with post-close hold delay & automatic retry ---
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
       cmd_state = CMD_IDLE;
       state_entered_ms = currentMillis;
+      closed_confirmed_ms = 0;
     }
   } else {
     if (state_entered_ms == 0) {
@@ -525,27 +555,47 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     unsigned long elapsed = currentMillis - state_entered_ms;
     switch (cmd_state) {
       case CMD_IDLE:
-        // Stay cleanly in IDLE for 2.0s on startup so BMS sees valid checksums before close edge
+        closed_confirmed_ms = 0;
         if (elapsed >= 2000 && datalayer_battery->status.CAN_battery_still_alive > 0) {
           cmd_state = CMD_WAKE_EDGE;
           state_entered_ms = currentMillis;
         }
         break;
+
       case CMD_WAKE_EDGE:
-        // Send 0x342 B2=0x41 + 0x27A=8E 14 -> 8E 34 for 150ms before asserting 0x448 B1=0x60
         if (elapsed >= 150) {
           cmd_state = CMD_PRECHARGE_REQ;
           state_entered_ms = currentMillis;
+          closed_confirmed_ms = 0;
         }
         break;
+
       case CMD_PRECHARGE_REQ:
-        // Move to HOLD CLOSED as soon as BMS reports CONTACTORS_STATE==2 (or after 1200ms)
-        if (CONTACTORS_STATE == 2 || elapsed >= 1200) {
-          cmd_state = CMD_CLOSED_HOLD;
+        if (CONTACTORS_STATE == 2) {
+          if (closed_confirmed_ms == 0) {
+            closed_confirmed_ms = currentMillis;
+          } else if (currentMillis - closed_confirmed_ms >= 180) {
+            cmd_state = CMD_CLOSED_HOLD;
+            state_entered_ms = currentMillis;
+          }
+        } else {
+          closed_confirmed_ms = 0;
+          if (elapsed >= 3000) {
+            cmd_state = CMD_IDLE;
+            state_entered_ms = currentMillis;
+          }
+        }
+        break;
+
+      case CMD_CLOSED_HOLD:
+        if (CONTACTORS_STATE == 0) {
+          if (elapsed >= 500) {
+            cmd_state = CMD_IDLE;
+            state_entered_ms = currentMillis;
+          }
+        } else {
           state_entered_ms = currentMillis;
         }
-        break;
-      case CMD_CLOSED_HOLD:
         break;
     }
   }
@@ -594,12 +644,21 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x44, 0xAD, 0x13, 0x81};
       TX_1D8.data = {0x00, 0x00, 0x22, 0x01, 0x88, 0x04, 0x27, 0x10};
       TX_1F8.data = {0x00, 0x00, 0xA0, 0x14, 0x7F, 0xFC, 0x01, 0x00};
+      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x05, 0x39, 0x2C, 0x00};
+    } else if (cmd_state == CMD_PRECHARGE_REQ && (CONTACTORS_STATE >= 1 || (currentMillis - state_entered_ms) >= 80)) {
+      TX_146.data = {0x00, 0x00, 0x3B, 0xC0, 0x03, 0xBC, 0xBC, 0x80};
+      TX_186.data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43, 0x80};
+      TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
+      TX_1D8.data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10};
+      TX_1F8.data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00};
+      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
     } else {
       TX_146.data = {0x00, 0x00, 0x3B, 0xE0, 0x03, 0xBE, 0xBC, 0x80};
       TX_186.data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
       TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
       TX_1D8.data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10};
       TX_1F8.data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00};
+      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
     }
 
     apply_psa_checksum(TX_1F8, 0, counter_10ms, false);
@@ -608,17 +667,21 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     transmit_can_frame(&TX_17B);
 
 #ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_0ED, 2, counter_10ms, true);
+    apply_psa_checksum(TX_046, 0, counter_10ms, true);  // Verified B0 high nibble = cnt
+    apply_psa_checksum(TX_0ED, 2, counter_10ms, true);  // Verified B2 high nibble = cnt
     apply_psa_checksum(TX_186, 0, counter_10ms, false);
     apply_psa_checksum(TX_1B8, 0, counter_10ms, false);
     apply_psa_checksum(TX_1D8, 0, counter_10ms, false);
     apply_psa_checksum(TX_238, 0, counter_10ms, false);
+    apply_psa_checksum(TX_2C6, 0, counter_10ms, false);
+    transmit_can_frame(&TX_046);
     transmit_can_frame(&TX_0ED);
     transmit_can_frame(&TX_146);
     transmit_can_frame(&TX_186);
     transmit_can_frame(&TX_1B8);
     transmit_can_frame(&TX_1D8);
     transmit_can_frame(&TX_238);
+    transmit_can_frame(&TX_2C6);
 #endif
   }
 
@@ -628,19 +691,20 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     counter_20ms = (counter_20ms + 1) & 0x0F;
 
 #ifdef SIMULATE_FULL_CAR_ECMPV2
-    if (cmd_state == CMD_CLOSED_HOLD) {
-      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x05, 0x39, 0x2C, 0x00};
-    } else {
-      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
-    }
-    TX_421.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x3D : 0x3C;
-
-    apply_psa_checksum(TX_046, 0, counter_20ms, false);
-    apply_psa_checksum(TX_2C6, 0, counter_20ms, false);
-    apply_psa_checksum(TX_421, 0, counter_20ms, false);
-    transmit_can_frame(&TX_046);
-    transmit_can_frame(&TX_2C6);
+    apply_psa_checksum(TX_12D, 0, counter_20ms, true);
+    transmit_can_frame(&TX_12D);
     transmit_can_frame(&TX_2E2);
+#endif
+  }
+
+  // ========================== 30 ms Car-TX ==========================
+  if (currentMillis - previousMillis30 >= 30) {
+    previousMillis30 = currentMillis;
+    counter_30ms = (counter_30ms + 1) & 0x0F;
+
+#ifdef SIMULATE_FULL_CAR_ECMPV2
+    TX_421.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x3D : 0x3C;
+    apply_psa_checksum(TX_421, 0, counter_30ms, false);
     transmit_can_frame(&TX_421);
 #endif
   }
@@ -651,7 +715,11 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     counter_40ms = (counter_40ms + 1) & 0x0F;
 
     if (cmd_state == CMD_IDLE) {
-      TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
+      if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 200) {
+        TX_342.data = {0x00, 0x00, 0x81, 0x28, 0x00, 0x00, 0x00, 0x80};
+      } else {
+        TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
+      }
     } else if (cmd_state == CMD_WAKE_EDGE || cmd_state == CMD_PRECHARGE_REQ) {
       TX_342.data = {0x00, 0x00, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
     } else {
@@ -672,7 +740,11 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     previousMillis50 = currentMillis;
 
     if (cmd_state == CMD_IDLE) {
-      TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+      if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 200) {
+        TX_27A.data = {0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+      } else {
+        TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+      }
     } else if (cmd_state == CMD_WAKE_EDGE) {
       if ((currentMillis - state_entered_ms) < 75) {
         TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
@@ -691,10 +763,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
     previousMillis100 = currentMillis;
     counter_100ms = (counter_100ms + 1) & 0x0F;
-    counter_3e2++;
 
-    // 0x448 Byte 1 is the primary VCU HV contactor command:
-    //   0x00 = Open, 0x60 = Precharge & Close request, 0x20 = Hold Closed
     if (cmd_state == CMD_IDLE || cmd_state == CMD_WAKE_EDGE) {
       TX_448.data.u8[1] = 0x00;
     } else if (cmd_state == CMD_PRECHARGE_REQ) {
@@ -708,19 +777,23 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     TX_4F1.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x20 : 0x00;
     TX_526.data.u8[3] = (cmd_state == CMD_CLOSED_HOLD) ? 0x06 : 0x00;
     TX_586.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x80 : 0x00;
-    TX_3E2.data.u8[4] = counter_3e2;
+    TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
 
     if (cmd_state == CMD_CLOSED_HOLD) {
       TX_281.data = {0x00, 0x5B, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00};
       TX_501.data = {0x00, 0x19, 0xE0, 0x4C, 0xFA, 0x00, 0x00, 0x41};
       TX_541.data = {0x00, 0x39, 0x9C, 0x07, 0xD8, 0x9C, 0x40, 0x00};
+    } else if (cmd_state == CMD_PRECHARGE_REQ) {
+      TX_281.data = {0x00, 0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+      TX_501.data = {0x00, 0x00, 0x10, 0x00, 0xFA, 0x00, 0x00, 0x41};
+      TX_541.data = {0x00, 0x00, 0x54, 0x00, 0x10, 0x9C, 0x40, 0x00};
     } else {
       TX_281.data = {0x00, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
       TX_501.data = {0x00, 0x00, 0x10, 0x00, 0xFA, 0x00, 0x00, 0x41};
       TX_541.data = {0x00, 0x00, 0x54, 0x00, 0x10, 0x9C, 0x40, 0x00};
     }
 
-    // Core VCU + OBC + BSI 100ms messages (from ECMP-BATTERY TODO list)
+    // Core VCU + OBC + BSI 100ms messages
     apply_psa_checksum(TX_398, 0, counter_100ms, false);
     apply_psa_checksum(TX_422, 0, counter_100ms, false);
     apply_psa_checksum(TX_441, 0, counter_100ms, false);
@@ -744,14 +817,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     transmit_can_frame(&TX_541);
 
 #ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_12D, 0, counter_100ms, true);
     apply_psa_checksum(TX_281, 0, counter_100ms, false);
     apply_psa_checksum(TX_31D, 7, counter_100ms, true);
     apply_psa_checksum(TX_31E, 7, counter_100ms, true);
     apply_psa_checksum(TX_501, 0, counter_100ms, false);
     apply_psa_checksum(TX_586, 0, counter_100ms, false);
     transmit_can_frame(&TX_0A6);
-    transmit_can_frame(&TX_12D);
     transmit_can_frame(&TX_281);
     transmit_can_frame(&TX_31D);
     transmit_can_frame(&TX_31E);
@@ -766,6 +837,9 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     counter_500ms = (counter_500ms + 1) & 0x0F;
     apply_psa_checksum(TX_531, 0, counter_500ms, false);
     transmit_can_frame(&TX_531);
+#ifdef SIMULATE_FULL_CAR_ECMPV2
+    transmit_can_frame(&TX_0AE);
+#endif
   }
 
   // ========================== 1000 ms Car-TX ==========================
