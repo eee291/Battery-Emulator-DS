@@ -12,6 +12,7 @@ static uint8_t s_bms_state_901e = 0xFF;
 static uint8_t s_req_can_901f = 0xFF;
 static bool s_pending_reboot = false;
 static unsigned long s_reboot_req_ms = 0;
+static bool s_has_rx_127 = false;
 
 uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
   uint32_t calc_soc = raw_SOC / 4;
@@ -32,6 +33,9 @@ void CmfaEvBattery::set_fake_soh(float mode) {
   } else if (cmd == 2) {
     operating_mode = 2;
     sleep_seq_start_ms = millis();
+    // Immediately zero allowed charge/discharge power when entering Sleep Mode
+    charge_power_w = 0;
+    discharge_power_w = 0;
   } else {
     operating_mode = 0;
   }
@@ -54,7 +58,13 @@ void CmfaEvBattery::update_values() {
   datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(
       (static_cast<double>(datalayer_battery->status.real_soc) / 10000) * datalayer_battery->info.total_capacity_Wh);
 
-  if (user_selected_use_estimated_charge_limits) {
+  if (operating_mode == 2) {
+    // Forbid inverter from charging or discharging while BMS is sleeping (without faulting inverter)
+    charge_power_w = 0;
+    discharge_power_w = 0;
+    datalayer_battery->status.max_charge_power_W = 0;
+    datalayer_battery->status.max_discharge_power_W = 0;
+  } else if (user_selected_use_estimated_charge_limits) {
     datalayer_battery->status.max_charge_power_W = datalayer.battery.status.override_charge_power_W;
     datalayer_battery->status.max_discharge_power_W = datalayer.battery.status.override_discharge_power_W;
   } else {
@@ -108,7 +118,7 @@ static const char* decode_901f(uint8_t v) {
 
 String CmfaEvBattery::get_uds_info_html() {
   String content;
-  content.reserve(1350);
+  content.reserve(1400);
 
   String mode_str;
   if (s_pending_reboot) {
@@ -124,12 +134,14 @@ String CmfaEvBattery::get_uds_info_html() {
       mode_str = "SLEEP BALANCE: NVROL COUNTDOWN (" + String(5 - sleep_elapsed_s) + "s)";
     } else {
       mode_str = "SLEEP BALANCE: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
-                 (bms_silent ? "ASLEEP (Tap Any Button to Wake)" : "SLEEPING...");
+                 (bms_silent ? "ASLEEP (0W Limits | Tap Button to Wake)" : "SLEEPING...");
     }
   }
 
   bool time_ready = (initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX);
   const char* reload_delay = (operating_mode == 2) ? "3500" : "200";
+  uint32_t hrs = absolute_time_saved / 60;
+  uint32_t mins = absolute_time_saved % 60;
 
   // clang-format off
   content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
@@ -147,7 +159,7 @@ String CmfaEvBattery::get_uds_info_html() {
              "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
              "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
              "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
-             "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
+             "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m [" << hrs << "h " << mins << "m] (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
              "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
              "<h4>0x3D6 Broadcast Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : (time_ready ? "ACTIVE" : "WAIT_UDS")) << "</h4>";
   // clang-format on
@@ -164,14 +176,17 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     case 0x127:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       rx_127_b0 = rx_frame.data.u8[0];
+      s_has_rx_127 = true;
       current_raw = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[2];
       SOC_raw = ((rx_frame.data.u8[4] << 8) | rx_frame.data.u8[5]);
       pack_voltage = (((rx_frame.data.u8[6] & 0x03) << 8) | rx_frame.data.u8[7]);
       break;
     case 0x3D6:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      charge_power_w = rx_frame.data.u8[2] * 500;
-      discharge_power_w = rx_frame.data.u8[3] * 500;
+      if (operating_mode != 2) {
+        charge_power_w = rx_frame.data.u8[2] * 500;
+        discharge_power_w = rx_frame.data.u8[3] * 500;
+      }
       lowest_cell_temperature = (rx_frame.data.u8[4] - 40);
       SOH = rx_frame.data.u8[5];
       heartbeat = rx_frame.data.u8[6];
@@ -231,7 +246,8 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     case PID_POLL_ABSOLUTE_TIME_SAVED:
       absolute_time_saved = value & 0xFFFFFFu;
       if (initial_absolute_time_saved == UINT32_MAX) initial_absolute_time_saved = absolute_time_saved;
-      if (absolute_time_saved == 0) absolute_time_saved = 2641642;
+      // If BMS starts at 0m (cold 12V boot), start counting from 1m so you can track exact runtime on the emulator!
+      if (absolute_time_saved == 0) absolute_time_saved = 1;
       break;
     case PID_POLL_BALANCE_SWITCHES: {
       uint8_t total_bits = 0;
@@ -409,18 +425,19 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  if (last_bms_rx_ms == 0) {
+  // Wait until we have actually received at least one 0x127 frame (s_has_rx_127)
+  // so we never misinterpret the initial rx_127_b0=0 default on a warm BE reboot!
+  if (!s_has_rx_127) {
     if (currentMillis - previousMillis100ms >= 100) {
       previousMillis100ms = currentMillis;
       transmit_can_frame(&CMFA_1EA);
       transmit_can_frame(&CMFA_3D3);
       transmit_can_frame(&CMFA_59B);
     }
+    transmit_uds_can(currentMillis);
     return;
   }
 
-  // If the BMS is ALREADY in an active state on a warm BE reboot, jump immediately to Step 3
-  // so we never send Step 0 reset frames (0x431=FF FC / 0x3D5=1E E0) to an already-awake BMS!
   if (!wakeup_started) {
     if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF) {
       wakeup_started = true;
@@ -489,7 +506,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       memcpy(CMFA_42B.data.u8, d42b, 7);
       CMFA_3D5.data.u8[3] = (dt < 500) ? 0x00 : 0x40;
       CMFA_3D4.data.u8[6] = 0x80;
-      CMFA_3D4.data.u8[7] = 0x64;  // bits 7..5 = 011b (3 = Normal RequestFormCAN)
+      CMFA_3D4.data.u8[7] = 0x64;
     } else if (operating_mode == 1) {
       // WAKE BALANCE (Idle mode: switches 0x3D7 B0 to 0x2A with zero DTCs)
       unsigned long idle_dt = currentMillis - sleep_seq_start_ms;
@@ -518,7 +535,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_431.data.u8[0] = 0x9C;
       CMFA_431.data.u8[1] = 0x40;
       CMFA_3D4.data.u8[6] = (idle_dt < 900) ? 0x80 : 0x98;
-      CMFA_3D4.data.u8[7] = (idle_dt < 700) ? 0x66 : 0x62;  // bits 7..5 = 011b (3 = Normal RequestFormCAN)
+      CMFA_3D4.data.u8[7] = (idle_dt < 700) ? 0x66 : 0x62;
     } else {
       // NORMAL DRIVE STATE (dt >= 1500ms)
       const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};
@@ -544,7 +561,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_431.data.u8[0] = 0x9C;
       CMFA_431.data.u8[1] = 0x40;
       CMFA_3D4.data.u8[6] = 0x80;
-      CMFA_3D4.data.u8[7] = 0x64;  // bits 7..5 = 011b (3 = Normal RequestFormCAN) so UDS 0x901E = Normal(5)!
+      CMFA_3D4.data.u8[7] = 0x64;
     }
 
     CMFA_3D4.data.u8[0] = (pack_time_life >> 16) & 0xFF;
@@ -579,7 +596,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       case 1: transmit_can_frame(&CMFA_42B); break;
       case 2: transmit_can_frame(&CMFA_3D3); break;
       case 3:
-        // Strictly block 0x3D4 until UDS has received a response for 0x91CF and 0x91C1!
         if (time_dids_ready) transmit_can_frame(&CMFA_3D4);
         break;
       case 4:
