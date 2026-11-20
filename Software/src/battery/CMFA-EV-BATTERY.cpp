@@ -6,6 +6,13 @@
 #include "../devboard/utils/events.h"
 #include "BATTERIES.h"
 
+static const uint16_t PID_BMS_STATE_901E = 0x901E;
+static const uint16_t PID_REQ_CAN_901F = 0x901F;
+static uint8_t s_bms_state_901e = 0xFF;
+static uint8_t s_req_can_901f = 0xFF;
+static bool s_pending_reboot = false;
+static unsigned long s_reboot_req_ms = 0;
+
 uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
   uint32_t calc_soc = raw_SOC / 4;
   return (calc_soc > 10000) ? 10000 : (uint16_t)calc_soc;
@@ -13,23 +20,17 @@ uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
 
 void CmfaEvBattery::set_fake_soh(float mode) {
   int cmd = (int)(mode + 0.5f);
-  // If waking up from NVROL Sleep (operating_mode == 2), perform an automatic warm reboot of BE
-  // so ESP32 TWAI CAN hardware resets cleanly out of Bus-Off and wakes the BMS immediately!
+  // If currently in NVROL Sleep (operating_mode == 2), trigger an automatic warm reboot of BE
+  // 250ms after the HTTP response is sent so ESP32 TWAI resets cleanly and wakes the BMS!
   if (operating_mode == 2) {
-    ESP.restart();
+    s_pending_reboot = true;
+    s_reboot_req_ms = millis();
     return;
   }
 
   if (cmd == 1) {
-    if (operating_mode == 0) {
-      operating_mode = 1;
-      sleep_seq_start_ms = millis();
-    } else if (operating_mode == 1) {
-      operating_mode = 3;
-      sleep_seq_start_ms = millis();
-    } else {
-      operating_mode = 0;
-    }
+    operating_mode = (operating_mode == 1) ? 0 : 1;
+    sleep_seq_start_ms = millis();
   } else if (cmd == 2) {
     operating_mode = 2;
     sleep_seq_start_ms = millis();
@@ -42,7 +43,6 @@ void CmfaEvBattery::update_values() {
   if (operating_mode == 2) {
     datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
   }
-
   if (soh_average != 10000 && soh_average != 0) {
     datalayer_battery->status.soh_pptt = soh_average * 50;
   } else {
@@ -116,9 +116,7 @@ String CmfaEvBattery::get_uds_info_html() {
   if (operating_mode == 0) {
     mode_str = "NORMAL DRIVE (0x43C=0x95)";
   } else if (operating_mode == 1) {
-    mode_str = "WAKE BALANCE 1: IDLE (3D4=98 62)";
-  } else if (operating_mode == 3) {
-    mode_str = "WAKE BALANCE 2: STANDBY (3D4=98 02)";
+    mode_str = "WAKE BALANCE: IDLE (3D4=98 62)";
   } else {
     unsigned long sleep_elapsed_s = (millis() - sleep_seq_start_ms) / 1000;
     bool bms_silent = (millis() - last_bms_rx_ms) > 1500;
@@ -126,19 +124,20 @@ String CmfaEvBattery::get_uds_info_html() {
       mode_str = "SLEEP BALANCE: NVROL COUNTDOWN (" + String(5 - sleep_elapsed_s) + "s)";
     } else {
       mode_str = "SLEEP BALANCE: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
-                 (bms_silent ? "ASLEEP (Tap Drive to Reboot & Wake)" : "SLEEPING...");
+                 (bms_silent ? "ASLEEP (Tap Any Button to Reboot & Wake)" : "SLEEPING...");
     }
   }
 
   bool time_ready = (initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX);
+  const char* reload_delay = (operating_mode == 2) ? "2500" : "200";
 
   // clang-format off
   content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
              "<h4>Balancing Switches (0x912B): " << active_balance_cells << " bits active [" << balance_hex_status << "]</h4>"
-             "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>setTimeout(()=>location.reload(),1500))\" style='background:#2e7d32;margin:4px'>Normal Drive Mode</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>location.reload())\" style='background:#1565c0;margin:4px'>Cycle Wake Balance (1/2)</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload(),1500))\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button></h4>"
-             "<h4>UDS State (0x901E): " << decode_901e(uds_bms_state_901e) << " | Req (0x901F): " << decode_901f(uds_req_from_can_901f) << "</h4>"
+             "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#2e7d32;margin:4px'>Normal Drive Mode</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#1565c0;margin:4px'>Toggle Wake Balance (Idle)</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button></h4>"
+             "<h4>UDS State (0x901E): " << decode_901e(s_bms_state_901e) << " | Req (0x901F): " << decode_901f(s_req_can_901f) << "</h4>"
              "<h4>SOC U (0x9002): " << (soc_u * 0.5f) << "% (raw: " << soc_u << ") | SOC Z (0x9001): " << (soc_z * 0.5f) << "% (raw: " << soc_z << ")</h4>"
              "<h4>SOH Average (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
              "<h4>Instant / CAN current: " << (((int32_t)instant_current_raw - 32767) * 250) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
@@ -158,11 +157,9 @@ String CmfaEvBattery::get_uds_info_html() {
 
 void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   last_bms_rx_ms = millis();
-
   if (handle_incoming_uds_can_frame(rx_frame)) {
     return;
   }
-
   switch (rx_frame.ID) {
     case 0x127:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
@@ -184,14 +181,12 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       rx_3d7_b0 = rx_frame.data.u8[0];
       break;
-    case 0x3D8:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      break;
     case 0x43C:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       rx_43c_b0 = rx_frame.data.u8[0];
       heartbeat2 = rx_frame.data.u8[2];
       break;
+    case 0x3D8:
     case 0x5A9:
     case 0x5AB:
     case 0x5C8:
@@ -205,84 +200,36 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
 
 uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) {
   switch (pid) {
-    case PID_POLL_SOCZ:
-      soc_z = (uint16_t)value;
-      break;
-    case PID_POLL_USOC:
-      soc_u = (uint16_t)value;
-      break;
-    case PID_POLL_SOH_AVERAGE:
-      soh_average = (uint16_t)value;
-      break;
-    case PID_POLL_AVERAGE_VOLTAGE_OF_CELLS:
-      average_voltage_of_cells = value;
-      break;
-    case PID_POLL_HIGHEST_CELL_VOLTAGE:
-      highest_cell_voltage_mv = (uint16_t)(value * 0.976563f);
-      break;
-    case PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE:
-      highest_cell_voltage_number = data[0];
-      break;
-    case PID_POLL_LOWEST_CELL_VOLTAGE:
-      lowest_cell_voltage_mv = (uint16_t)(value * 0.976563f);
-      break;
-    case PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE:
-      lowest_cell_voltage_number = data[0];
-      break;
-    case PID_POLL_INSTANT_CURRENT:
-      instant_current_raw = value;
-      break;
-    case PID_POLL_100MS_CURRENT:
-      averaged_current_raw = value;
-      break;
-    case PID_POLL_MAX_REGEN:
-      max_regen_power = (uint16_t)value;
-      break;
-    case PID_POLL_MAX_DISCHARGE_POWER:
-      max_discharge_power = (uint16_t)value;
-      break;
-    case PID_POLL_12V_BATTERY:
-      lead_acid_voltage = (uint16_t)value;
-      break;
-    case PID_POLL_AVERAGE_TEMPERATURE:
-      average_temperature = (int16_t)(((int32_t)value - 40) * 10);
-      break;
-    case PID_POLL_MIN_TEMPERATURE:
-      minimum_temperature = (int16_t)(((int32_t)value - 40) * 10);
-      break;
-    case PID_POLL_MAX_TEMPERATURE:
-      maximum_temperature = (int16_t)(((int32_t)value - 40) * 10);
-      break;
-    case PID_POLL_MAX_CHARGE_POWER:
-      maximum_charge_power = (uint16_t)value;
-      break;
-    case PID_POLL_END_OF_CHARGE_FLAG:
-      end_of_charge = data[0];
-      break;
-    case PID_POLL_INTERLOCK_FLAG:
-      interlock_flag = data[0];
-      break;
-    case PID_POLL_BMS_STATE_ON_CAN:
-      uds_bms_state_901e = (uint8_t)value;
-      break;
-    case PID_POLL_REQUEST_FROM_CAN:
-      uds_req_from_can_901f = (uint8_t)value;
-      break;
-    case PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING:
-      cumulative_energy_when_discharging = value;
-      break;
-    case PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING:
-      cumulative_energy_when_charging = value;
-      break;
+    case PID_POLL_SOCZ: soc_z = (uint16_t)value; break;
+    case PID_POLL_USOC: soc_u = (uint16_t)value; break;
+    case PID_POLL_SOH_AVERAGE: soh_average = (uint16_t)value; break;
+    case PID_POLL_AVERAGE_VOLTAGE_OF_CELLS: average_voltage_of_cells = value; break;
+    case PID_POLL_HIGHEST_CELL_VOLTAGE: highest_cell_voltage_mv = (uint16_t)(value * 0.976563f); break;
+    case PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE: highest_cell_voltage_number = data[0]; break;
+    case PID_POLL_LOWEST_CELL_VOLTAGE: lowest_cell_voltage_mv = (uint16_t)(value * 0.976563f); break;
+    case PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE: lowest_cell_voltage_number = data[0]; break;
+    case PID_POLL_INSTANT_CURRENT: instant_current_raw = value; break;
+    case PID_POLL_100MS_CURRENT: averaged_current_raw = value; break;
+    case PID_POLL_MAX_REGEN: max_regen_power = (uint16_t)value; break;
+    case PID_POLL_MAX_DISCHARGE_POWER: max_discharge_power = (uint16_t)value; break;
+    case PID_POLL_12V_BATTERY: lead_acid_voltage = (uint16_t)value; break;
+    case PID_POLL_AVERAGE_TEMPERATURE: average_temperature = (int16_t)(((int32_t)value - 40) * 10); break;
+    case PID_POLL_MIN_TEMPERATURE: minimum_temperature = (int16_t)(((int32_t)value - 40) * 10); break;
+    case PID_POLL_MAX_TEMPERATURE: maximum_temperature = (int16_t)(((int32_t)value - 40) * 10); break;
+    case PID_POLL_MAX_CHARGE_POWER: maximum_charge_power = (uint16_t)value; break;
+    case PID_POLL_END_OF_CHARGE_FLAG: end_of_charge = data[0]; break;
+    case PID_POLL_INTERLOCK_FLAG: interlock_flag = data[0]; break;
+    case PID_BMS_STATE_901E: s_bms_state_901e = (uint8_t)value; break;
+    case PID_REQ_CAN_901F: s_req_can_901f = (uint8_t)value; break;
+    case PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING: cumulative_energy_when_discharging = value; break;
+    case PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING: cumulative_energy_when_charging = value; break;
     case PID_POLL_PACK_TIME_LIFE:
       pack_time_life = (value & 0x7FFFFFFFu) >> 5;
-      if (initial_pack_time_life == UINT32_MAX)
-        initial_pack_time_life = pack_time_life;
+      if (initial_pack_time_life == UINT32_MAX) initial_pack_time_life = pack_time_life;
       break;
     case PID_POLL_ABSOLUTE_TIME_SAVED:
       absolute_time_saved = value & 0xFFFFFFu;
-      if (initial_absolute_time_saved == UINT32_MAX)
-        initial_absolute_time_saved = absolute_time_saved;
+      if (initial_absolute_time_saved == UINT32_MAX) initial_absolute_time_saved = absolute_time_saved;
       break;
     case PID_POLL_BALANCE_SWITCHES: {
       uint8_t total_bits = 0;
@@ -290,19 +237,15 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
       for (uint16_t b = 0; b < length; b++) {
         uint8_t byte_val = data[b];
         for (uint8_t bit = 0; bit < 8; bit++) {
-          if (byte_val & (1 << bit)) {
-            total_bits++;
-          }
+          if (byte_val & (1 << bit)) total_bits++;
         }
         if (b < 10) {
-          if (byte_val < 0x10)
-            hex_dump += "0";
+          if (byte_val < 0x10) hex_dump += "0";
           hex_dump += String(byte_val, HEX);
         }
       }
       active_balance_cells = total_bits;
       balance_hex_status = (total_bits > 0) ? hex_dump : "ALL OFF";
-
       uint8_t cells = datalayer_battery->info.number_of_cells;
       if (length >= (cells + 7) / 8) {
         for (uint8_t i = 0; i < cells; i++) {
@@ -335,14 +278,17 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
       break;
     }
   }
-
-  if (pid != PID_POLL_INSTANT_CURRENT) {
-    return PID_POLL_INSTANT_CURRENT;
-  }
-  return 0;
+  return (pid != PID_POLL_INSTANT_CURRENT) ? PID_POLL_INSTANT_CURRENT : 0;
 }
 
 void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
+  if (s_pending_reboot) {
+    if (currentMillis - s_reboot_req_ms >= 250) {
+      ESP.restart();
+    }
+    return;
+  }
+
   if (boot_start_ms == 0) {
     boot_start_ms = currentMillis;
     last_minute_tick_ms = currentMillis;
@@ -357,12 +303,9 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  // MODE 2: SLEEP BALANCE MODE (5s NVROL Shutdown countdown -> total CAN bus silence)
   if (operating_mode == 2) {
     unsigned long sleep_dt = currentMillis - sleep_seq_start_ms;
-    if (sleep_dt >= 5000) {
-      return;
-    }
+    if (sleep_dt >= 5000) return;
 
     if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
       previousMillis10ms = currentMillis;
@@ -431,29 +374,17 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
         case 0: transmit_can_frame(&CMFA_431); break;
         case 1: transmit_can_frame(&CMFA_42B); break;
         case 2: transmit_can_frame(&CMFA_3D3); break;
-        case 3:
-          if (time_dids_ready) transmit_can_frame(&CMFA_3D4);
-          break;
+        case 3: if (time_dids_ready) transmit_can_frame(&CMFA_3D4); break;
         case 4:
           CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
           counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
           transmit_can_frame(&CMFA_443);
           transmit_can_frame(&CMFA_442);
           break;
-        case 5:
-          transmit_can_frame(&CMFA_59B);
-          transmit_can_frame(&CMFA_3D5);
-          break;
-        case 6:
-          CMFA_511.data.u8[0] = 0x04;
-          transmit_can_frame(&CMFA_511);
-          break;
-        case 7:
-          if (tick_100ms_count % 10 == 0) transmit_can_frame(&CMFA_69F);
-          break;
-        case 8:
-          if (tick_100ms_count % 30 == 0) transmit_can_frame(&CMFA_5D5);
-          break;
+        case 5: transmit_can_frame(&CMFA_59B); transmit_can_frame(&CMFA_3D5); break;
+        case 6: CMFA_511.data.u8[0] = 0x04; transmit_can_frame(&CMFA_511); break;
+        case 7: if (tick_100ms_count % 10 == 0) transmit_can_frame(&CMFA_69F); break;
+        case 8: if (tick_100ms_count % 30 == 0) transmit_can_frame(&CMFA_5D5); break;
         case 9: tick_100ms_count++; break;
       }
       subslot_100ms = (subslot_100ms + 1) % 10;
@@ -461,8 +392,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // MODE 0 (NORMAL DRIVE) & MODE 1 / 3 (WAKE BALANCE)
-  // Start the 4-step wakeup handshake once UDS has read 0x91CF & 0x91C1 (so 0x3D4 has the true saved time!)
+  // Start wakeup handshake only after UDS reads 0x91CF & 0x91C1 so 0x3D4 has the true saved time!
   if (!wakeup_started && last_bms_rx_ms != 0 && (time_dids_ready || (currentMillis - boot_start_ms > 2000))) {
     wakeup_started = true;
     if (pack_time_life == 0) pack_time_life = 27005;
@@ -534,6 +464,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_3D4.data.u8[6] = 0x80;
       CMFA_3D4.data.u8[7] = 0x14;
     } else if (operating_mode == 1) {
+      // WAKE BALANCE (Idle mode: switches 0x3D7 B0 to 0x2A with zero DTCs)
       unsigned long idle_dt = currentMillis - sleep_seq_start_ms;
       const uint8_t d134[8] = {0x97, 0x4E, 0xDC, 0x59, 0x81, 0x8C, 0x7C, 0x00};
       const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x57, 0xBC, 0x28, 0x3C};
@@ -561,32 +492,8 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_431.data.u8[1] = 0x40;
       CMFA_3D4.data.u8[6] = (idle_dt < 900) ? 0x80 : 0x98;
       CMFA_3D4.data.u8[7] = (idle_dt < 100) ? 0x06 : ((idle_dt < 700) ? 0x66 : 0x62);
-    } else if (operating_mode == 3) {
-      const uint8_t d134[8] = {0x97, 0x90, 0x98, 0x65, 0xC2, 0x4C, 0x80, 0x00};
-      const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5C, 0x8A, 0x28, 0x32};
-      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x51, 0x51, 0x76, 0x10};
-      const uint8_t d261[8] = {0x55, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-      const uint8_t d262[8] = {0x00, 0xB7, 0x00, 0x25, 0x01, 0x61, 0x00, 0x0B};
-      const uint8_t d3d3[8] = {0x47, 0x1F, 0x00, 0x02, 0x5D, 0x20, 0xB2, 0xDA};
-      const uint8_t d42b[7] = {0x69, 0x00, 0x29, 0x92, 0x1A, 0x00, 0x00};
-      const uint8_t d442[6] = {0x5F, 0x00, 0x2A, 0x00, 0x68, 0x08};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_231.data.u8, d231, 8);
-      memcpy(CMFA_251.data.u8, d251, 8);
-      memcpy(CMFA_261.data.u8, d261, 8);
-      memcpy(CMFA_262.data.u8, d262, 8);
-      memcpy(CMFA_3D3.data.u8, d3d3, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      memcpy(CMFA_442.data.u8, d442, 6);
-      CMFA_511.data.u8[0] = 0x04;
-      CMFA_3D5.data.u8[3] = 0x40;
-      CMFA_3D5.data.u8[5] = 0x00;
-      CMFA_3D5.data.u8[6] = 0x00;
-      CMFA_431.data.u8[0] = 0x9C;
-      CMFA_431.data.u8[1] = 0x40;
-      CMFA_3D4.data.u8[6] = 0x98;
-      CMFA_3D4.data.u8[7] = 0x02;
     } else {
+      // NORMAL DRIVE STATE (dt >= 1500ms)
       const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};
       const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5B, 0x68, 0x28, 0x3C};
       const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
@@ -647,7 +554,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       case 1: transmit_can_frame(&CMFA_42B); break;
       case 2: transmit_can_frame(&CMFA_3D3); break;
       case 3:
-        // NEVER send 0x3D4 until UDS has read 0x91CF and 0x91C1 from the BMS!
+        // Only transmit 0x3D4 after UDS has read 0x91CF and 0x91C1 from the BMS!
         if (time_dids_ready || wakeup_started) transmit_can_frame(&CMFA_3D4);
         break;
       case 4:
@@ -683,7 +590,7 @@ void CmfaEvBattery::setup(void) {
 
   static const uint16_t pid_scan_list[] = {
       PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
-      PID_POLL_BMS_STATE_ON_CAN, PID_POLL_REQUEST_FROM_CAN,
+      PID_BMS_STATE_901E, PID_REQ_CAN_901F,
       PID_POLL_SOH_AVERAGE, PID_POLL_AVERAGE_VOLTAGE_OF_CELLS, PID_POLL_HIGHEST_CELL_VOLTAGE,
       PID_POLL_LOWEST_CELL_VOLTAGE, PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE, PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE,
       PID_POLL_12V_BATTERY, PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING, PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING,
@@ -692,7 +599,7 @@ void CmfaEvBattery::setup(void) {
       PID_POLL_MAX_REGEN, PID_POLL_MAX_DISCHARGE_POWER, PID_POLL_MAX_CHARGE_POWER,
       PID_POLL_END_OF_CHARGE_FLAG, PID_POLL_INTERLOCK_FLAG,
       PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
-      PID_POLL_BMS_STATE_ON_CAN, PID_POLL_REQUEST_FROM_CAN,
+      PID_BMS_STATE_901E, PID_REQ_CAN_901F,
       PID_POLL_CELL_1, PID_POLL_CELL_2, PID_POLL_CELL_3, PID_POLL_CELL_4, PID_POLL_CELL_5, PID_POLL_CELL_6,
       PID_POLL_CELL_7, PID_POLL_CELL_8, PID_POLL_CELL_9, PID_POLL_CELL_10, PID_POLL_CELL_11, PID_POLL_CELL_12,
       PID_POLL_CELL_13, PID_POLL_CELL_14, PID_POLL_CELL_15, PID_POLL_CELL_16, PID_POLL_CELL_17, PID_POLL_CELL_18,
