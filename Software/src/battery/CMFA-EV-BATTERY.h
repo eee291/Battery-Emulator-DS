@@ -1,712 +1,270 @@
-#include "CMFA-EV-BATTERY.h"
-#include <Arduino.h>
-#include <cstring>
-#include "../communication/can/comm_can.h"
+#ifndef CMFA_EV_BATTERY_H
+#define CMFA_EV_BATTERY_H
+
 #include "../datalayer/datalayer.h"
-#include "../devboard/utils/events.h"
-#include "BATTERIES.h"
+#include "UdsCanBattery.h"
 
-uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
-  uint32_t calc_soc = raw_SOC / 4;
-  return (calc_soc > 10000) ? 10000 : (uint16_t)calc_soc;
-}
-
-void CmfaEvBattery::set_fake_soh(float mode) {
-  int cmd = (int)(mode + 0.5f);
-  // If waking up from NVROL Sleep (operating_mode == 2), perform an automatic warm reboot of BE
-  // so ESP32 TWAI CAN hardware resets cleanly out of Bus-Off and wakes the BMS immediately!
-  if (operating_mode == 2) {
-    ESP.restart();
-    return;
+class CmfaEvBattery : public UdsCanBattery {
+ public:
+  CmfaEvBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, CAN_Interface targetCan) : UdsCanBattery(targetCan) {
+    datalayer_battery = datalayer_ptr;
+    allows_contactor_closing = nullptr;
+    dtc = &datalayer_battery->dtc;
+    average_voltage_of_cells = 0;
   }
 
-  if (cmd == 1) {
-    if (operating_mode == 0) {
-      operating_mode = 1;
-      sleep_seq_start_ms = millis();
-    } else if (operating_mode == 1) {
-      operating_mode = 3;
-      sleep_seq_start_ms = millis();
-    } else {
-      operating_mode = 0;
-    }
-  } else if (cmd == 2) {
-    operating_mode = 2;
-    sleep_seq_start_ms = millis();
-  } else {
-    operating_mode = 0;
-  }
-}
-
-void CmfaEvBattery::update_values() {
-  if (operating_mode == 2) {
-    datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+  CmfaEvBattery() : UdsCanBattery() {
+    datalayer_battery = &datalayer.battery;
+    allows_contactor_closing = &datalayer.system.status.battery_allows_contactor_closing;
+    dtc = &datalayer_battery->dtc;
   }
 
-  if (soh_average != 10000 && soh_average != 0) {
-    datalayer_battery->status.soh_pptt = soh_average * 50;
-  } else {
-    datalayer_battery->status.soh_pptt = (SOH * 100);
-  }
+  virtual void setup(void);
+  virtual void handle_incoming_can_frame(CAN_frame rx_frame);
+  virtual void update_values();
+  virtual void transmit_can(unsigned long currentMillis);
+  static constexpr const char* Name = "CMFA platform, 27 kWh battery";
 
-  datalayer_battery->status.real_soc = rescale_raw_SOC(SOC_raw);
-  datalayer_battery->status.current_dA = (((int32_t)current_raw * 10) / 4) - 5000;
-  datalayer_battery->status.voltage_dV = pack_voltage * 5;
-  datalayer_battery->info.total_capacity_Wh = 27000;
-  datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(
-      (static_cast<double>(datalayer_battery->status.real_soc) / 10000) * datalayer_battery->info.total_capacity_Wh);
+  String get_uds_info_html() override;
+  const char* get_dtc_json_filename() override { return "cmfa_dacia_spring_renault_kze_dtc.json"; }
 
-  if (user_selected_use_estimated_charge_limits) {
-    datalayer_battery->status.max_charge_power_W = datalayer.battery.status.override_charge_power_W;
-    datalayer_battery->status.max_discharge_power_W = datalayer.battery.status.override_discharge_power_W;
-  } else {
-    datalayer_battery->status.max_charge_power_W = charge_power_w;
-    datalayer_battery->status.max_discharge_power_W = discharge_power_w;
-  }
+  bool supports_charged_energy() { return true; }
+  void set_fake_soh(float mode) override;
 
-  datalayer_battery->status.temperature_min_dC = (lowest_cell_temperature * 10);
-  datalayer_battery->status.temperature_max_dC = (highest_cell_temperature * 10);
-  datalayer_battery->status.cell_min_voltage_mV = lowest_cell_voltage_mv;
-  datalayer_battery->status.cell_max_voltage_mV = highest_cell_voltage_mv;
+ protected:
+  uint16_t handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) override;
 
-  if (lead_acid_voltage < 11000) {
-    set_event(EVENT_12V_LOW, lead_acid_voltage, battery_index);
-  }
-}
+ private:
+  DATALAYER_BATTERY_TYPE* datalayer_battery;
+  bool* allows_contactor_closing;
 
-template <typename T>
-inline String& operator<<(String& str, const T& value) {
-  str += value;
-  return str;
-}
+  uint16_t rescale_raw_SOC(uint32_t raw_SOC);
 
-static const char* decode_901e(uint8_t v) {
-  switch (v) {
-    case 0: return "NotUsed(0)";
-    case 1: return "SlowChg(1)";
-    case 2: return "FastChg(2)";
-    case 3: return "Init(3)";
-    case 4: return "Transitory(4)";
-    case 5: return "Normal(5)";
-    case 6: return "QuickDrop(6)";
-    case 7: return "Unavail(7)";
-    default: return "...";
-  }
-}
+  static const int MAX_PACK_VOLTAGE_DV = 3060;
+  static const int MIN_PACK_VOLTAGE_DV = 2185;
+  static const int MAX_CELL_DEVIATION_MV = 100;
+  static const int MAX_CELL_VOLTAGE_MV = 4250;
+  static const int MIN_CELL_VOLTAGE_MV = 2700;
 
-static const char* decode_901f(uint8_t v) {
-  switch (v) {
-    case 0: return "NoReq(0)";
-    case 1: return "SlowChg(1)";
-    case 2: return "FastChg(2)";
-    case 3: return "Normal(3)";
-    case 4: return "QuickDrop(4)";
-    case 5: return "Cameleon(5)";
-    case 6: return "NotUsed(6)";
-    case 7: return "Unavail(7)";
-    default: return "...";
-  }
-}
+  static const int PID_POLL_SOCZ = 0x9001;
+  static const int PID_POLL_USOC = 0x9002;
+  static const int PID_POLL_SOH_AVERAGE = 0x9003;
+  static const int PID_POLL_AVERAGE_VOLTAGE_OF_CELLS = 0x9006;
+  static const int PID_POLL_HIGHEST_CELL_VOLTAGE = 0x9007;
+  static const int PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE = 0x9008;
+  static const int PID_POLL_LOWEST_CELL_VOLTAGE = 0x9009;
+  static const int PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE = 0x900A;
+  static const int PID_POLL_CURRENT_OFFSET = 0x900C;
+  static const int PID_POLL_INSTANT_CURRENT = 0x900D;
+  static const int PID_POLL_MAX_REGEN = 0x900E;
+  static const int PID_POLL_MAX_DISCHARGE_POWER = 0x900F;
+  static const int PID_POLL_12V_BATTERY = 0x9011;
+  static const int PID_POLL_AVERAGE_TEMPERATURE = 0x9012;
+  static const int PID_POLL_MIN_TEMPERATURE = 0x9013;
+  static const int PID_POLL_MAX_TEMPERATURE = 0x9014;
+  static const int PID_POLL_MAX_CHARGE_POWER = 0x9018;
+  static const int PID_POLL_END_OF_CHARGE_FLAG = 0x9019;
+  static const int PID_POLL_INTERLOCK_FLAG = 0x901A;
+  static const int PID_POLL_BATTERY_IDENTIFICATION = 0x901B;
+  static const int PID_POLL_BMS_STATE_ON_CAN = 0x901E;
+  static const int PID_POLL_REQUEST_FROM_CAN = 0x901F;
+  static const int PID_POLL_100MS_CURRENT = 0x925D;
+  static const int PID_POLL_TEMPORISATION = 0x9281;
+  static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;
+  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x91C1;
+  static const int PID_POLL_CELL_1 = 0x9021;
+  static const int PID_POLL_CELL_2 = 0x9022;
+  static const int PID_POLL_CELL_3 = 0x9023;
+  static const int PID_POLL_CELL_4 = 0x9024;
+  static const int PID_POLL_CELL_5 = 0x9025;
+  static const int PID_POLL_CELL_6 = 0x9026;
+  static const int PID_POLL_CELL_7 = 0x9027;
+  static const int PID_POLL_CELL_8 = 0x9028;
+  static const int PID_POLL_CELL_9 = 0x9029;
+  static const int PID_POLL_CELL_10 = 0x902A;
+  static const int PID_POLL_CELL_11 = 0x902B;
+  static const int PID_POLL_CELL_12 = 0x902C;
+  static const int PID_POLL_CELL_13 = 0x902D;
+  static const int PID_POLL_CELL_14 = 0x902E;
+  static const int PID_POLL_CELL_15 = 0x902F;
+  static const int PID_POLL_CELL_16 = 0x9030;
+  static const int PID_POLL_CELL_17 = 0x9031;
+  static const int PID_POLL_CELL_18 = 0x9032;
+  static const int PID_POLL_CELL_19 = 0x9033;
+  static const int PID_POLL_CELL_20 = 0x9034;
+  static const int PID_POLL_CELL_21 = 0x9035;
+  static const int PID_POLL_CELL_22 = 0x9036;
+  static const int PID_POLL_CELL_23 = 0x9037;
+  static const int PID_POLL_CELL_24 = 0x9038;
+  static const int PID_POLL_CELL_25 = 0x9039;
+  static const int PID_POLL_CELL_26 = 0x903A;
+  static const int PID_POLL_CELL_27 = 0x903B;
+  static const int PID_POLL_CELL_28 = 0x903C;
+  static const int PID_POLL_CELL_29 = 0x903D;
+  static const int PID_POLL_CELL_30 = 0x903E;
+  static const int PID_POLL_CELL_31 = 0x903F;
+  static const int PID_POLL_DIDS_SUPPORTED_IN_RANGE_9041_9060 = 0x9040;
+  static const int PID_POLL_CELL_32 = 0x9041;
+  static const int PID_POLL_CELL_33 = 0x9042;
+  static const int PID_POLL_CELL_34 = 0x9043;
+  static const int PID_POLL_CELL_35 = 0x9044;
+  static const int PID_POLL_CELL_36 = 0x9045;
+  static const int PID_POLL_CELL_37 = 0x9046;
+  static const int PID_POLL_CELL_38 = 0x9047;
+  static const int PID_POLL_CELL_39 = 0x9048;
+  static const int PID_POLL_CELL_40 = 0x9049;
+  static const int PID_POLL_CELL_41 = 0x904A;
+  static const int PID_POLL_CELL_42 = 0x904B;
+  static const int PID_POLL_CELL_43 = 0x904C;
+  static const int PID_POLL_CELL_44 = 0x904D;
+  static const int PID_POLL_CELL_45 = 0x904E;
+  static const int PID_POLL_CELL_46 = 0x904F;
+  static const int PID_POLL_CELL_47 = 0x9050;
+  static const int PID_POLL_CELL_48 = 0x9051;
+  static const int PID_POLL_CELL_49 = 0x9052;
+  static const int PID_POLL_CELL_50 = 0x9053;
+  static const int PID_POLL_CELL_51 = 0x9054;
+  static const int PID_POLL_CELL_52 = 0x9055;
+  static const int PID_POLL_CELL_53 = 0x9056;
+  static const int PID_POLL_CELL_54 = 0x9057;
+  static const int PID_POLL_CELL_55 = 0x9058;
+  static const int PID_POLL_CELL_56 = 0x9059;
+  static const int PID_POLL_CELL_57 = 0x905A;
+  static const int PID_POLL_CELL_58 = 0x905B;
+  static const int PID_POLL_CELL_59 = 0x905C;
+  static const int PID_POLL_CELL_60 = 0x905D;
+  static const int PID_POLL_CELL_61 = 0x905E;
+  static const int PID_POLL_CELL_62 = 0x905F;
+  static const int PID_POLL_DIDS_SUPPORTED_IN_RANGE_9061_9080 = 0x9060;
+  static const int PID_POLL_CELL_63 = 0x9061;
+  static const int PID_POLL_CELL_64 = 0x9062;
+  static const int PID_POLL_CELL_65 = 0x9063;
+  static const int PID_POLL_CELL_66 = 0x9064;
+  static const int PID_POLL_CELL_67 = 0x9065;
+  static const int PID_POLL_CELL_68 = 0x9066;
+  static const int PID_POLL_CELL_69 = 0x9067;
+  static const int PID_POLL_CELL_70 = 0x9068;
+  static const int PID_POLL_CELL_71 = 0x9069;
+  static const int PID_POLL_CELL_72 = 0x906A;
+  static const int PID_POLL_SOH_AVAILABLE_POWER_CALCULATION = 0x91BC;
+  static const int PID_POLL_SOH_GENERATED_POWER_CALCULATION = 0x91BD;
+  static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING = 0x9243;
+  static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING = 0x9245;
+  static const int PID_POLL_CUMULATIVE_ENERGY_IN_REGEN = 0x9247;
+  static const int PID_POLL_BALANCE_CAPACITY_TOTAL = 0x924F;
+  static const int PID_POLL_BALANCE_TIME_TOTAL = 0x9250;
+  static const int PID_POLL_BALANCE_CAPACITY_SLEEP = 0x9251;
+  static const int PID_POLL_BALANCE_TIME_SLEEP = 0x9252;
+  static const int PID_POLL_BALANCE_CAPACITY_WAKE = 0x9262;
+  static const int PID_POLL_BALANCE_TIME_WAKE = 0x9263;
+  static const int PID_POLL_BMS_STATE = 0x9259;
+  static const int PID_POLL_BALANCE_SWITCHES = 0x912B;
 
-String CmfaEvBattery::get_uds_info_html() {
-  String content;
-  content.reserve(1350);
+  CAN_frame CMFA_1EA = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x1EA, .data = {0x00}};
+  CAN_frame CMFA_125 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x125, .data = {0x7D, 0x7D, 0x7D, 0x07, 0x82, 0x6A, 0x8A}};
+  CAN_frame CMFA_134 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x134, .data = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00}};
+  CAN_frame CMFA_135 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x135, .data = {0xD5, 0x85, 0x38, 0x80, 0x01}};
+  CAN_frame CMFA_231 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x231, .data = {0x27, 0x10, 0x27, 0x10, 0x5B, 0x68, 0x28, 0x3C}};
+  CAN_frame CMFA_240 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x240, .data = {0x27, 0x02, 0x27, 0x0F, 0x28, 0x5A, 0x27, 0xCE}};
+  CAN_frame CMFA_251 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x251, .data = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10}};
+  CAN_frame CMFA_261 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x261, .data = {0xAA, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10}};
+  CAN_frame CMFA_262 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x262, .data = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21}};
+  CAN_frame CMFA_3D3 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D3, .data = {0x47, 0x1E, 0x00, 0x01, 0xB2, 0x80, 0x5D, 0xD2}};
+  CAN_frame CMFA_3D4 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D4, .data = {0x01, 0x2A, 0xD9, 0x28, 0x4A, 0xAA, 0x80, 0x04}};
+  CAN_frame CMFA_3D5 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x3D5, .data = {0xFF, 0xFF, 0x1E, 0xE0, 0x00, 0x00, 0x00}};
+  CAN_frame CMFA_42B = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x42B, .data = {0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00}};
+  CAN_frame CMFA_431 = {.FD = false, .ext_ID = false, .DLC = 2, .ID = 0x431, .data = {0xFF, 0xFC}};
+  CAN_frame CMFA_442 = {.FD = false, .ext_ID = false, .DLC = 6, .ID = 0x442, .data = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10}};
+  CAN_frame CMFA_443 = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x443, .data = {0x00, 0x2D, 0x00}};
+  CAN_frame CMFA_500 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x500, .data = {0x00, 0xCE, 0x6F, 0x38, 0x03}};
+  CAN_frame CMFA_511 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x511, .data = {0x04, 0x45, 0x82, 0xC9, 0x43, 0x17, 0xBC}};
+  CAN_frame CMFA_59B = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x59B, .data = {0x00, 0x02, 0x00}};
+  CAN_frame CMFA_5D5 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x5D5, .data = {0x00, 0x00, 0x00, 0x00, 0x00}};
+  CAN_frame CMFA_69F = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x69F, .data = {0x16, 0x63, 0x22, 0x5F}};
 
-  String mode_str;
-  if (operating_mode == 0) {
-    mode_str = "NORMAL DRIVE (0x43C=0x95)";
-  } else if (operating_mode == 1) {
-    mode_str = "WAKE BALANCE 1: IDLE (3D4=98 62)";
-  } else if (operating_mode == 3) {
-    mode_str = "WAKE BALANCE 2: STANDBY (3D4=98 02)";
-  } else {
-    unsigned long sleep_elapsed_s = (millis() - sleep_seq_start_ms) / 1000;
-    bool bms_silent = (millis() - last_bms_rx_ms) > 1500;
-    if (sleep_elapsed_s < 5) {
-      mode_str = "SLEEP BALANCE: NVROL COUNTDOWN (" + String(5 - sleep_elapsed_s) + "s)";
-    } else {
-      mode_str = "SLEEP BALANCE: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
-                 (bms_silent ? "ASLEEP (Tap Drive to Reboot & Wake)" : "SLEEPING...");
-    }
-  }
+  unsigned long boot_start_ms = 0;
+  unsigned long wakeup_start_ms = 0;
+  unsigned long last_minute_tick_ms = 0;
+  bool wakeup_started = false;
+  uint8_t subslot_100ms = 0;
+  uint8_t counter_100ms_443 = 0;
+  uint16_t tick_100ms_count = 0;
+  uint8_t rx_127_b0 = 0;
+  uint8_t rx_3d7_b0 = 0;
+  uint8_t rx_43c_b0 = 0;
+  uint8_t uds_bms_state_901e = 0xFF;
+  uint8_t uds_req_from_can_901f = 0xFF;
 
-  // clang-format off
-  content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
-             "<h4>Balancing Switches (0x912B): " << active_balance_cells << " bits active [" << balance_hex_status << "]</h4>"
-             "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>setTimeout(()=>location.reload(),1500))\" style='background:#2e7d32;margin:4px'>Normal Drive Mode</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>location.reload())\" style='background:#1565c0;margin:4px'>Cycle Wake Balance (1/2)</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload(),1500))\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button></h4>"
-             "<h4>UDS State (0x901E): " << decode_901e(uds_bms_state_901e) << " | Req (0x901F): " << decode_901f(uds_req_from_can_901f) << "</h4>"
-             "<h4>SOC U (0x9002): " << (soc_u * 0.5f) << "% (raw: " << soc_u << ") | SOC Z (0x9001): " << (soc_z * 0.5f) << "% (raw: " << soc_z << ")</h4>"
-             "<h4>SOH Average (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
-             "<h4>Instant / CAN current: " << (((int32_t)instant_current_raw - 32767) * 250) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
-             "<h4>12V (0x9011): " << lead_acid_voltage << "mV | SumV (0x9006): " << ((average_voltage_of_cells * 125) / 16) << "mV</h4>"
-             "<h4>Highest / Lowest cell: #" << highest_cell_voltage_number << " / #" << lowest_cell_voltage_number << "</h4>"
-             "<h4>Max regen / dis / chg: " << (max_regen_power * 250) << "W / " << (max_discharge_power * 250) << "W / " << (maximum_charge_power * 250) << "W</h4>"
-             "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
-             "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
-             "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
-             "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
-             "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
-             "<h4>0x3D6 Broadcast Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : "ACTIVE") << "</h4>";
-  // clang-format on
+  uint8_t operating_mode = 0;
+  unsigned long sleep_seq_start_ms = 0;
+  unsigned long last_bms_rx_ms = 0;
+  uint8_t active_balance_cells = 0;
+  String balance_hex_status = "None";
 
-  return content;
-}
+  bool end_of_charge = false;
+  bool interlock_flag = false;
+  uint16_t soc_z = 0;
+  uint16_t soc_u = 0;
+  uint16_t max_regen_power = 0;
+  uint16_t max_discharge_power = 0;
+  int16_t average_temperature = 0;
+  int16_t minimum_temperature = 0;
+  int16_t maximum_temperature = 0;
+  uint16_t maximum_charge_power = 0;
+  uint16_t SOH_available_power = 0;
+  uint16_t SOH_generated_power = 0;
+  uint32_t average_voltage_of_cells = 0;
+  uint16_t highest_cell_voltage_mv = 3700;
+  uint16_t lowest_cell_voltage_mv = 3700;
+  uint16_t lead_acid_voltage = 12000;
+  uint8_t highest_cell_voltage_number = 0;
+  uint8_t lowest_cell_voltage_number = 0;
+  uint32_t cumulative_energy_when_discharging = 0;
+  uint32_t cumulative_energy_when_charging = 0;
+  uint32_t cumulative_energy_in_regen = 0;
+  uint32_t pack_time_life = 0;
+  uint32_t absolute_time_saved = 0;
+  uint32_t initial_pack_time_life = UINT32_MAX;
+  uint32_t initial_absolute_time_saved = UINT32_MAX;
+  uint16_t soh_average = 10000;
+  int32_t balance_capacity_total = 0;
+  int32_t balance_time_total = 0;
+  int32_t balance_capacity_sleep = 0;
+  int32_t balance_time_sleep = 0;
+  int32_t balance_capacity_wake = 0;
+  int32_t balance_time_wake = 0;
+  int32_t initial_balance_capacity_total = INT32_MIN;
+  int32_t initial_balance_time_total = INT32_MIN;
+  int32_t initial_balance_capacity_sleep = INT32_MIN;
+  int32_t initial_balance_time_sleep = INT32_MIN;
+  int32_t initial_balance_capacity_wake = INT32_MIN;
+  int32_t initial_balance_time_wake = INT32_MIN;
+  uint8_t bms_state = 0;
+  uint8_t temporisation = 0xFF;
 
-void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
-  last_bms_rx_ms = millis();
+  uint8_t counter_10ms = 0;
+  uint8_t content_125[16] = {0x07, 0x0C, 0x01, 0x06, 0x0B, 0x00, 0x05, 0x0A,
+                             0x0F, 0x04, 0x09, 0x0E, 0x03, 0x08, 0x0D, 0x02};
+  uint8_t content_135[16] = {0x85, 0xD5, 0x25, 0x75, 0xC5, 0x15, 0x65, 0xB5,
+                             0x05, 0x55, 0xA5, 0xF5, 0x45, 0x95, 0xE5, 0x35};
+  unsigned long previousMillis100ms = 0;
+  unsigned long previousMillis10ms = 0;
 
-  if (handle_incoming_uds_can_frame(rx_frame)) {
-    return;
-  }
+  static const int MAXSOC = 9000;
+  static const int MINSOC = 500;
 
-  switch (rx_frame.ID) {
-    case 0x127:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      rx_127_b0 = rx_frame.data.u8[0];
-      current_raw = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[2];
-      SOC_raw = ((rx_frame.data.u8[4] << 8) | rx_frame.data.u8[5]);
-      pack_voltage = (((rx_frame.data.u8[6] & 0x03) << 8) | rx_frame.data.u8[7]);
-      break;
-    case 0x3D6:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      charge_power_w = rx_frame.data.u8[2] * 500;
-      discharge_power_w = rx_frame.data.u8[3] * 500;
-      lowest_cell_temperature = (rx_frame.data.u8[4] - 40);
-      SOH = rx_frame.data.u8[5];
-      heartbeat = rx_frame.data.u8[6];
-      highest_cell_temperature = (rx_frame.data.u8[7] - 40);
-      break;
-    case 0x3D7:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      rx_3d7_b0 = rx_frame.data.u8[0];
-      break;
-    case 0x3D8:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      break;
-    case 0x43C:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      rx_43c_b0 = rx_frame.data.u8[0];
-      heartbeat2 = rx_frame.data.u8[2];
-      break;
-    case 0x5A9:
-    case 0x5AB:
-    case 0x5C8:
-    case 0x5E1:
-      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      break;
-    default:
-      break;
-  }
-}
+  uint8_t heartbeat = 0;
+  uint8_t heartbeat2 = 0;
+  uint32_t SOC_raw = 20000;
+  uint16_t SOH = 99;
+  int16_t current_raw = 2000;
+  uint32_t instant_current_raw = 32767;
+  uint32_t averaged_current_raw = 32640;
+  uint16_t pack_voltage = 0;
+  int16_t highest_cell_temperature = 0;
+  int16_t lowest_cell_temperature = 0;
+  uint32_t discharge_power_w = 0;
+  uint32_t charge_power_w = 0;
+};
 
-uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* data, uint16_t length) {
-  switch (pid) {
-    case PID_POLL_SOCZ:
-      soc_z = (uint16_t)value;
-      break;
-    case PID_POLL_USOC:
-      soc_u = (uint16_t)value;
-      break;
-    case PID_POLL_SOH_AVERAGE:
-      soh_average = (uint16_t)value;
-      break;
-    case PID_POLL_AVERAGE_VOLTAGE_OF_CELLS:
-      average_voltage_of_cells = value;
-      break;
-    case PID_POLL_HIGHEST_CELL_VOLTAGE:
-      highest_cell_voltage_mv = (uint16_t)(value * 0.976563f);
-      break;
-    case PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE:
-      highest_cell_voltage_number = data[0];
-      break;
-    case PID_POLL_LOWEST_CELL_VOLTAGE:
-      lowest_cell_voltage_mv = (uint16_t)(value * 0.976563f);
-      break;
-    case PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE:
-      lowest_cell_voltage_number = data[0];
-      break;
-    case PID_POLL_INSTANT_CURRENT:
-      instant_current_raw = value;
-      break;
-    case PID_POLL_100MS_CURRENT:
-      averaged_current_raw = value;
-      break;
-    case PID_POLL_MAX_REGEN:
-      max_regen_power = (uint16_t)value;
-      break;
-    case PID_POLL_MAX_DISCHARGE_POWER:
-      max_discharge_power = (uint16_t)value;
-      break;
-    case PID_POLL_12V_BATTERY:
-      lead_acid_voltage = (uint16_t)value;
-      break;
-    case PID_POLL_AVERAGE_TEMPERATURE:
-      average_temperature = (int16_t)(((int32_t)value - 40) * 10);
-      break;
-    case PID_POLL_MIN_TEMPERATURE:
-      minimum_temperature = (int16_t)(((int32_t)value - 40) * 10);
-      break;
-    case PID_POLL_MAX_TEMPERATURE:
-      maximum_temperature = (int16_t)(((int32_t)value - 40) * 10);
-      break;
-    case PID_POLL_MAX_CHARGE_POWER:
-      maximum_charge_power = (uint16_t)value;
-      break;
-    case PID_POLL_END_OF_CHARGE_FLAG:
-      end_of_charge = data[0];
-      break;
-    case PID_POLL_INTERLOCK_FLAG:
-      interlock_flag = data[0];
-      break;
-    case PID_POLL_BMS_STATE_ON_CAN:
-      uds_bms_state_901e = (uint8_t)value;
-      break;
-    case PID_POLL_REQUEST_FROM_CAN:
-      uds_req_from_can_901f = (uint8_t)value;
-      break;
-    case PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING:
-      cumulative_energy_when_discharging = value;
-      break;
-    case PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING:
-      cumulative_energy_when_charging = value;
-      break;
-    case PID_POLL_PACK_TIME_LIFE:
-      pack_time_life = (value & 0x7FFFFFFFu) >> 5;
-      if (initial_pack_time_life == UINT32_MAX)
-        initial_pack_time_life = pack_time_life;
-      break;
-    case PID_POLL_ABSOLUTE_TIME_SAVED:
-      absolute_time_saved = value & 0xFFFFFFu;
-      if (initial_absolute_time_saved == UINT32_MAX)
-        initial_absolute_time_saved = absolute_time_saved;
-      break;
-    case PID_POLL_BALANCE_SWITCHES: {
-      uint8_t total_bits = 0;
-      String hex_dump = "";
-      for (uint16_t b = 0; b < length; b++) {
-        uint8_t byte_val = data[b];
-        for (uint8_t bit = 0; bit < 8; bit++) {
-          if (byte_val & (1 << bit)) {
-            total_bits++;
-          }
-        }
-        if (b < 10) {
-          if (byte_val < 0x10)
-            hex_dump += "0";
-          hex_dump += String(byte_val, HEX);
-        }
-      }
-      active_balance_cells = total_bits;
-      balance_hex_status = (total_bits > 0) ? hex_dump : "ALL OFF";
-
-      uint8_t cells = datalayer_battery->info.number_of_cells;
-      if (length >= (cells + 7) / 8) {
-        for (uint8_t i = 0; i < cells; i++) {
-          bool bit_from_start = (data[i >> 3] >> (7 - (i & 7))) & 0x01;
-          bool bit_from_end = (data[length - 1 - (i >> 3)] >> (i & 7)) & 0x01;
-          datalayer_battery->status.cell_balancing_status.set(i, bit_from_start || bit_from_end);
-        }
-      }
-      break;
-    }
-    default: {
-      uint8_t cellnumber = 0;
-      if (pid >= PID_POLL_CELL_1 && pid <= PID_POLL_CELL_31) {
-        cellnumber = (pid - PID_POLL_CELL_1);
-      } else if (pid >= PID_POLL_CELL_32 && pid <= PID_POLL_CELL_62) {
-        cellnumber = (pid - PID_POLL_CELL_1) - 1;
-      } else if (pid >= PID_POLL_CELL_63 && pid <= PID_POLL_CELL_72) {
-        cellnumber = (pid - PID_POLL_CELL_1) - 2;
-      } else {
-        break;
-      }
-      if (cellnumber < MAX_AMOUNT_CELLS) {
-        uint16_t cellvoltage_reading = (uint16_t)value;
-        if (cellvoltage_reading == 0) {
-          cellvoltage_reading = 10;
-          set_event(EVENT_BATTERY_FUSE, cellnumber, battery_index);
-        }
-        datalayer_battery->status.cell_voltages_mV[cellnumber] = (uint16_t)(cellvoltage_reading * 0.976563f);
-      }
-      break;
-    }
-  }
-
-  if (pid != PID_POLL_INSTANT_CURRENT) {
-    return PID_POLL_INSTANT_CURRENT;
-  }
-  return 0;
-}
-
-void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
-  if (boot_start_ms == 0) {
-    boot_start_ms = currentMillis;
-    last_minute_tick_ms = currentMillis;
-  }
-
-  if (currentMillis - last_minute_tick_ms >= 60000) {
-    last_minute_tick_ms += 60000;
-    if (absolute_time_saved != 0) {
-      absolute_time_saved++;
-    }
-  }
-
-  // MODE 2: SLEEP BALANCE MODE (5s NVROL Shutdown countdown -> total CAN bus silence)
-  if (operating_mode == 2) {
-    unsigned long sleep_dt = currentMillis - sleep_seq_start_ms;
-    if (sleep_dt >= 5000) {
-      return;
-    }
-
-    if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
-      previousMillis10ms = currentMillis;
-      uint32_t dec = sleep_dt / 160;
-      uint8_t b6_countdown = (dec >= 0x18) ? 0x80 : (uint8_t)(0x98 - dec);
-
-      if (sleep_dt < 4000) {
-        const uint8_t d134[8] = {0x97, 0x90, 0x98, 0x65, 0xC2, 0x4C, 0x80, 0x00};
-        const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5C, 0x4E, 0x28, 0x32};
-        const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x51, 0x51, 0x76, 0x10};
-        const uint8_t d261[8] = {0x55, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-        const uint8_t d3d3[8] = {0x47, 0x1F, 0x00, 0x02, 0x5D, 0x20, 0xB2, 0xDA};
-        const uint8_t d42b[7] = {0x69, 0x00, 0x29, 0xB2, 0x1A, 0x00, 0x00};
-        const uint8_t d442[6] = {0x5C, 0x00, 0x29, 0x00, 0x68, 0x10};
-        memcpy(CMFA_134.data.u8, d134, 8);
-        memcpy(CMFA_231.data.u8, d231, 8);
-        memcpy(CMFA_251.data.u8, d251, 8);
-        memcpy(CMFA_261.data.u8, d261, 8);
-        memcpy(CMFA_3D3.data.u8, d3d3, 8);
-        memcpy(CMFA_42B.data.u8, d42b, 7);
-        memcpy(CMFA_442.data.u8, d442, 6);
-        CMFA_3D5.data.u8[3] = 0x40;
-        CMFA_3D4.data.u8[6] = b6_countdown;
-        CMFA_3D4.data.u8[7] = (sleep_dt < 200) ? 0x02 : ((sleep_dt < 2800) ? 0x12 : 0x16);
-      } else {
-        const uint8_t d134[8] = {0x0A, 0x10, 0x98, 0x65, 0xC2, 0x4C, 0x80, 0x00};
-        const uint8_t d231[8] = {0x27, 0x10, 0x25, 0x1C, 0x27, 0x32, 0x27, 0x04};
-        const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB1, 0x51, 0x51, 0x76, 0x10};
-        const uint8_t d261[8] = {0xAA, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-        const uint8_t d3d3[8] = {0x44, 0x1E, 0x00, 0x01, 0xB2, 0xA0, 0x5D, 0xD5};
-        memcpy(CMFA_134.data.u8, d134, 8);
-        memcpy(CMFA_231.data.u8, d231, 8);
-        memcpy(CMFA_251.data.u8, d251, 8);
-        memcpy(CMFA_261.data.u8, d261, 8);
-        memcpy(CMFA_3D3.data.u8, d3d3, 8);
-        CMFA_3D5.data.u8[3] = 0xE0;
-        CMFA_3D4.data.u8[6] = 0x80;
-        CMFA_3D4.data.u8[7] = 0x04;
-      }
-
-      CMFA_431.data.u8[0] = 0x9C;
-      CMFA_431.data.u8[1] = 0x40;
-      uint32_t tx_mileage = (pack_time_life != 0) ? pack_time_life : 0x00697D;
-      uint32_t tx_minutes = (absolute_time_saved != 0) ? absolute_time_saved : 0x284AAA;
-      CMFA_3D4.data.u8[0] = (tx_mileage >> 16) & 0xFF;
-      CMFA_3D4.data.u8[1] = (tx_mileage >> 8) & 0xFF;
-      CMFA_3D4.data.u8[2] = tx_mileage & 0xFF;
-      CMFA_3D4.data.u8[3] = (tx_minutes >> 16) & 0xFF;
-      CMFA_3D4.data.u8[4] = (tx_minutes >> 8) & 0xFF;
-      CMFA_3D4.data.u8[5] = tx_minutes & 0xFF;
-
-      CMFA_135.data.u8[1] = content_135[counter_10ms];
-      CMFA_125.data.u8[3] = content_125[counter_10ms];
-      CMFA_125.data.u8[6] = 0x8A;
-      counter_10ms = (counter_10ms + 1) % 16;
-
-      transmit_can_frame(&CMFA_135);
-      transmit_can_frame(&CMFA_134);
-      transmit_can_frame(&CMFA_125);
-      transmit_can_frame(&CMFA_1EA);
-      transmit_can_frame(&CMFA_231);
-      transmit_can_frame(&CMFA_240);
-      transmit_can_frame(&CMFA_251);
-      transmit_can_frame(&CMFA_261);
-      transmit_can_frame(&CMFA_262);
-
-      switch (subslot_100ms) {
-        case 0: transmit_can_frame(&CMFA_431); break;
-        case 1: transmit_can_frame(&CMFA_42B); break;
-        case 2: transmit_can_frame(&CMFA_3D3); break;
-        case 3: transmit_can_frame(&CMFA_3D4); break;
-        case 4:
-          CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
-          counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
-          transmit_can_frame(&CMFA_443);
-          transmit_can_frame(&CMFA_442);
-          break;
-        case 5:
-          transmit_can_frame(&CMFA_59B);
-          transmit_can_frame(&CMFA_3D5);
-          break;
-        case 6:
-          CMFA_511.data.u8[0] = 0x04;
-          transmit_can_frame(&CMFA_511);
-          break;
-        case 7:
-          if (tick_100ms_count % 10 == 0) transmit_can_frame(&CMFA_69F);
-          break;
-        case 8:
-          if (tick_100ms_count % 30 == 0) transmit_can_frame(&CMFA_5D5);
-          break;
-        case 9: tick_100ms_count++; break;
-      }
-      subslot_100ms = (subslot_100ms + 1) % 10;
-    }
-    return;
-  }
-
-  // MODE 0 (NORMAL DRIVE) & MODE 1 / 3 (WAKE BALANCE)
-  if (!wakeup_started && last_bms_rx_ms != 0) {
-    wakeup_started = true;
-    if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF) {
-      wakeup_start_ms = (currentMillis > 5000) ? (currentMillis - 5000) : 0;
-    } else {
-      wakeup_start_ms = currentMillis;
-    }
-  } else if (wakeup_started && (rx_127_b0 == 0x00 || rx_127_b0 == 0xFF) &&
-             (currentMillis - wakeup_start_ms > 3000) && operating_mode == 0) {
-    wakeup_start_ms = currentMillis;
-  }
-
-  if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
-    previousMillis10ms = currentMillis;
-
-    unsigned long dt = 0;
-    if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF && wakeup_started && (currentMillis - wakeup_start_ms < 4500)) {
-      dt = 5000;
-    } else if (wakeup_started) {
-      dt = currentMillis - wakeup_start_ms;
-    }
-
-    if (!wakeup_started || dt < 200) {
-      const uint8_t d134[8] = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00};
-      const uint8_t d251[8] = {0x10, 0x00, 0x00, 0xF2, 0x2E, 0x2D, 0x76, 0x10};
-      const uint8_t d262[8] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      const uint8_t d3d3[8] = {0x47, 0x1E, 0x00, 0x01, 0xB2, 0x80, 0xB2, 0xD3};
-      const uint8_t d42b[7] = {0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00};
-      const uint8_t d442[6] = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_251.data.u8, d251, 8);
-      memcpy(CMFA_262.data.u8, d262, 8);
-      memcpy(CMFA_3D3.data.u8, d3d3, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      memcpy(CMFA_442.data.u8, d442, 6);
-      CMFA_431.data.u8[0] = 0xFF;
-      CMFA_431.data.u8[1] = 0xFC;
-      CMFA_3D5.data.u8[3] = 0xE0;
-      CMFA_3D5.data.u8[5] = (dt >= 100) ? 0xFF : 0x00;
-      CMFA_3D5.data.u8[6] = (dt >= 100) ? 0xFF : 0x00;
-      CMFA_3D4.data.u8[6] = 0x80;
-      CMFA_3D4.data.u8[7] = 0x04;
-    } else if (dt < 400) {
-      const uint8_t d134[8] = {0x01, 0xCE, 0x3C, 0x55, 0xD2, 0xEC, 0x80, 0x00};
-      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, (uint8_t)((dt < 300) ? 0x12 : 0x92), 0x1A, 0x00, 0x00};
-      const uint8_t d442[6] = {0x5B, 0x00, 0x29, 0x00, 0x6A, 0x10};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      memcpy(CMFA_442.data.u8, d442, 6);
-      CMFA_431.data.u8[0] = 0x65;
-      CMFA_431.data.u8[1] = 0xF0;
-      CMFA_3D5.data.u8[3] = (dt < 300) ? 0xE0 : 0x00;
-      CMFA_3D5.data.u8[5] = 0x00;
-      CMFA_3D5.data.u8[6] = 0x00;
-      CMFA_3D4.data.u8[6] = 0x80;
-      CMFA_3D4.data.u8[7] = 0x14;
-    } else if (dt < 1500) {
-      const uint8_t d134[8] = {0x02, 0x50, 0x8C, 0x63, 0xD2, 0x4C, 0x80, 0x00};
-      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
-      const uint8_t d262[8] = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21};
-      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, 0x92, 0x1A, 0x00, 0x00};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_251.data.u8, d251, 8);
-      memcpy(CMFA_262.data.u8, d262, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      CMFA_3D5.data.u8[3] = (dt < 500) ? 0x00 : 0x40;
-      CMFA_3D4.data.u8[6] = 0x80;
-      CMFA_3D4.data.u8[7] = 0x14;
-    } else if (operating_mode == 1) {
-      // Step 3B-1: WAKE BALANCE 1 (Idle transition from saulius_windows.txt 6170.0s -> 6170.8s with 442=52 00 2A 00 5E 08)
-      unsigned long idle_dt = currentMillis - sleep_seq_start_ms;
-      const uint8_t d134[8] = {0x97, 0x4E, 0xDC, 0x59, 0x81, 0x8C, 0x7C, 0x00};
-      const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x57, 0xBC, 0x28, 0x3C};
-      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x49, 0x47, 0x76, 0x10};
-      const uint8_t d261[8] = {0xAA, 0x01, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-      const uint8_t d262[8] = {0x01, 0xA3, 0x00, 0x1D, 0x00, 0x3D, 0x00, 0x0D};
-      const uint8_t d3d3[8] = {(uint8_t)((idle_dt < 800) ? 0x8B : 0x4B), 0x1E, 0x00, 0x02, 0x5D, 0x80, 0xB2, 0xC5};
-      const uint8_t d42b[7] = {0x5E, 0x00, 0x23, 0x90, 0x00, 0x00, 0x00};
-      const uint8_t d442[6] = {0x52, 0x00, 0x2A, 0x00, 0x5E, 0x08};
-      const uint8_t d500[5] = {(uint8_t)((idle_dt < 200) ? 0x00 : 0x02), 0xBE, 0x57, 0x49, 0x28};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_231.data.u8, d231, 8);
-      memcpy(CMFA_251.data.u8, d251, 8);
-      memcpy(CMFA_261.data.u8, d261, 8);
-      memcpy(CMFA_262.data.u8, d262, 8);
-      memcpy(CMFA_3D3.data.u8, d3d3, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      memcpy(CMFA_442.data.u8, d442, 6);
-      memcpy(CMFA_500.data.u8, d500, 5);
-      CMFA_511.data.u8[0] = (idle_dt < 400) ? 0x05 : 0x00;
-      CMFA_3D5.data.u8[3] = 0x00;
-      CMFA_3D5.data.u8[5] = 0x00;
-      CMFA_3D5.data.u8[6] = 0x00;
-      CMFA_431.data.u8[0] = 0x9C;
-      CMFA_431.data.u8[1] = 0x40;
-      CMFA_3D4.data.u8[6] = (idle_dt < 900) ? 0x80 : 0x98;
-      CMFA_3D4.data.u8[7] = (idle_dt < 100) ? 0x06 : ((idle_dt < 700) ? 0x66 : 0x62);
-    } else if (operating_mode == 3) {
-      // Step 3B-2: WAKE BALANCE 2 (Post-Charge Standby Idle from saulius_windows.txt 4055.3s: 0x3D4 = 98 02 [No Request],
-      // 0x42B B3 = 0x92, 0x442 B5 = 0x08 — avoids 0x3D4 B7 = 0x22 so P1B0513 is not triggered!)
-      const uint8_t d134[8] = {0x97, 0x90, 0x98, 0x65, 0xC2, 0x4C, 0x80, 0x00};
-      const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5C, 0x8A, 0x28, 0x32};
-      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x51, 0x51, 0x76, 0x10};
-      const uint8_t d261[8] = {0x55, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-      const uint8_t d262[8] = {0x00, 0xB7, 0x00, 0x25, 0x01, 0x61, 0x00, 0x0B};
-      const uint8_t d3d3[8] = {0x47, 0x1F, 0x00, 0x02, 0x5D, 0x20, 0xB2, 0xDA};
-      const uint8_t d42b[7] = {0x69, 0x00, 0x29, 0x92, 0x1A, 0x00, 0x00};
-      const uint8_t d442[6] = {0x5F, 0x00, 0x2A, 0x00, 0x68, 0x08};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_231.data.u8, d231, 8);
-      memcpy(CMFA_251.data.u8, d251, 8);
-      memcpy(CMFA_261.data.u8, d261, 8);
-      memcpy(CMFA_262.data.u8, d262, 8);
-      memcpy(CMFA_3D3.data.u8, d3d3, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      memcpy(CMFA_442.data.u8, d442, 6);
-      CMFA_511.data.u8[0] = 0x04;
-      CMFA_3D5.data.u8[3] = 0x40;
-      CMFA_3D5.data.u8[5] = 0x00;
-      CMFA_3D5.data.u8[6] = 0x00;
-      CMFA_431.data.u8[0] = 0x9C;
-      CMFA_431.data.u8[1] = 0x40;
-      CMFA_3D4.data.u8[6] = 0x98;
-      CMFA_3D4.data.u8[7] = 0x02;
-    } else {
-      const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};
-      const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5B, 0x68, 0x28, 0x3C};
-      const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
-      const uint8_t d261[8] = {0xAA, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
-      const uint8_t d262[8] = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21};
-      const uint8_t d3d3[8] = {0x47, 0x1E, 0x00, 0x01, 0xB2, 0x80, 0x5D, 0xD2};
-      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, (uint8_t)((dt < 3000) ? 0x92 : 0xB2), 0x1A, 0x00, 0x00};
-      const uint8_t d442[6] = {0x5A, 0x00, 0x29, 0x00, 0x6A, 0x10};
-      memcpy(CMFA_134.data.u8, d134, 8);
-      memcpy(CMFA_231.data.u8, d231, 8);
-      memcpy(CMFA_251.data.u8, d251, 8);
-      memcpy(CMFA_261.data.u8, d261, 8);
-      memcpy(CMFA_262.data.u8, d262, 8);
-      memcpy(CMFA_3D3.data.u8, d3d3, 8);
-      memcpy(CMFA_42B.data.u8, d42b, 7);
-      memcpy(CMFA_442.data.u8, d442, 6);
-      CMFA_511.data.u8[0] = 0x04;
-      CMFA_3D5.data.u8[3] = 0x40;
-      CMFA_3D5.data.u8[5] = 0x00;
-      CMFA_3D5.data.u8[6] = 0x00;
-      if (dt >= 4300) {
-        CMFA_431.data.u8[0] = 0x9C;
-        CMFA_431.data.u8[1] = 0x40;
-      }
-      CMFA_3D4.data.u8[6] = 0x80;
-      CMFA_3D4.data.u8[7] = (dt < 6000) ? 0x14 : ((dt < 16000) ? 0x0C : 0x04);
-    }
-
-    uint32_t tx_mileage = (pack_time_life != 0) ? pack_time_life : 0x00697D;
-    uint32_t tx_minutes = (absolute_time_saved != 0) ? absolute_time_saved : 0x284AAA;
-    CMFA_3D4.data.u8[0] = (tx_mileage >> 16) & 0xFF;
-    CMFA_3D4.data.u8[1] = (tx_mileage >> 8) & 0xFF;
-    CMFA_3D4.data.u8[2] = tx_mileage & 0xFF;
-    CMFA_3D4.data.u8[3] = (tx_minutes >> 16) & 0xFF;
-    CMFA_3D4.data.u8[4] = (tx_minutes >> 8) & 0xFF;
-    CMFA_3D4.data.u8[5] = tx_minutes & 0xFF;
-
-    if (operating_mode == 1) {
-      CMFA_135.data.u8[1] = (content_135[counter_10ms] & 0xF0) | 0x09;
-      CMFA_125.data.u8[6] = 0x5A;
-    } else {
-      CMFA_135.data.u8[1] = content_135[counter_10ms];
-      CMFA_125.data.u8[6] = 0x8A;
-    }
-    CMFA_125.data.u8[3] = content_125[counter_10ms];
-    counter_10ms = (counter_10ms + 1) % 16;
-
-    transmit_can_frame(&CMFA_135);
-    transmit_can_frame(&CMFA_134);
-    transmit_can_frame(&CMFA_125);
-    transmit_can_frame(&CMFA_1EA);
-    transmit_can_frame(&CMFA_231);
-    transmit_can_frame(&CMFA_240);
-    transmit_can_frame(&CMFA_251);
-    transmit_can_frame(&CMFA_261);
-    transmit_can_frame(&CMFA_262);
-
-    switch (subslot_100ms) {
-      case 0: transmit_can_frame(&CMFA_431); break;
-      case 1: transmit_can_frame(&CMFA_42B); break;
-      case 2: transmit_can_frame(&CMFA_3D3); break;
-      case 3: transmit_can_frame(&CMFA_3D4); break;
-      case 4:
-        CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
-        counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
-        transmit_can_frame(&CMFA_443);
-        transmit_can_frame(&CMFA_442);
-        break;
-      case 5:
-        transmit_can_frame(&CMFA_59B);
-        transmit_can_frame(&CMFA_3D5);
-        break;
-      case 6:
-        transmit_can_frame(&CMFA_511);
-        if (operating_mode == 1) transmit_can_frame(&CMFA_500);
-        break;
-      case 7:
-        if (tick_100ms_count % 10 == 0) transmit_can_frame(&CMFA_69F);
-        break;
-      case 8:
-        if (tick_100ms_count % 30 == 0) transmit_can_frame(&CMFA_5D5);
-        break;
-      case 9: tick_100ms_count++; break;
-    }
-    subslot_100ms = (subslot_100ms + 1) % 10;
-  }
-
-  transmit_uds_can(currentMillis);
-}
-
-void CmfaEvBattery::setup(void) {
-  setup_uds(0x79B, 0x7BB);
-
-  static const uint16_t pid_scan_list[] = {
-      PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
-      PID_POLL_BMS_STATE_ON_CAN, PID_POLL_REQUEST_FROM_CAN,
-      PID_POLL_SOH_AVERAGE, PID_POLL_AVERAGE_VOLTAGE_OF_CELLS, PID_POLL_HIGHEST_CELL_VOLTAGE,
-      PID_POLL_LOWEST_CELL_VOLTAGE, PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE, PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE,
-      PID_POLL_12V_BATTERY, PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING, PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING,
-      PID_POLL_SOCZ, PID_POLL_USOC, PID_POLL_INSTANT_CURRENT,
-      PID_POLL_AVERAGE_TEMPERATURE, PID_POLL_MIN_TEMPERATURE, PID_POLL_MAX_TEMPERATURE,
-      PID_POLL_MAX_REGEN, PID_POLL_MAX_DISCHARGE_POWER, PID_POLL_MAX_CHARGE_POWER,
-      PID_POLL_END_OF_CHARGE_FLAG, PID_POLL_INTERLOCK_FLAG,
-      PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
-      PID_POLL_BMS_STATE_ON_CAN, PID_POLL_REQUEST_FROM_CAN,
-      PID_POLL_CELL_1, PID_POLL_CELL_2, PID_POLL_CELL_3, PID_POLL_CELL_4, PID_POLL_CELL_5, PID_POLL_CELL_6,
-      PID_POLL_CELL_7, PID_POLL_CELL_8, PID_POLL_CELL_9, PID_POLL_CELL_10, PID_POLL_CELL_11, PID_POLL_CELL_12,
-      PID_POLL_CELL_13, PID_POLL_CELL_14, PID_POLL_CELL_15, PID_POLL_CELL_16, PID_POLL_CELL_17, PID_POLL_CELL_18,
-      PID_POLL_CELL_19, PID_POLL_CELL_20, PID_POLL_CELL_21, PID_POLL_CELL_22, PID_POLL_CELL_23, PID_POLL_CELL_24,
-      PID_POLL_CELL_25, PID_POLL_CELL_26, PID_POLL_CELL_27, PID_POLL_CELL_28, PID_POLL_CELL_29, PID_POLL_CELL_30,
-      PID_POLL_CELL_31, PID_POLL_CELL_32, PID_POLL_CELL_33, PID_POLL_CELL_34, PID_POLL_CELL_35, PID_POLL_CELL_36,
-      PID_POLL_CELL_37, PID_POLL_CELL_38, PID_POLL_CELL_39, PID_POLL_CELL_40, PID_POLL_CELL_41, PID_POLL_CELL_42,
-      PID_POLL_CELL_43, PID_POLL_CELL_44, PID_POLL_CELL_45, PID_POLL_CELL_46, PID_POLL_CELL_47, PID_POLL_CELL_48,
-      PID_POLL_CELL_49, PID_POLL_CELL_50, PID_POLL_CELL_51, PID_POLL_CELL_52, PID_POLL_CELL_53, PID_POLL_CELL_54,
-      PID_POLL_CELL_55, PID_POLL_CELL_56, PID_POLL_CELL_57, PID_POLL_CELL_58, PID_POLL_CELL_59, PID_POLL_CELL_60,
-      PID_POLL_CELL_61, PID_POLL_CELL_62, PID_POLL_CELL_63, PID_POLL_CELL_64, PID_POLL_CELL_65, PID_POLL_CELL_66,
-      PID_POLL_CELL_67, PID_POLL_CELL_68, PID_POLL_CELL_69, PID_POLL_CELL_70, PID_POLL_CELL_71, PID_POLL_CELL_72,
-  };
-  set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
-
-  strncpy(datalayer.system.info.battery_protocol, Name, 63);
-  datalayer.system.info.battery_protocol[63] = '\0';
-  datalayer.system.status.battery_allows_contactor_closing = true;
-  datalayer_battery->info.number_of_cells = 72;
-  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_DV;
-  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
-  datal
+#endif
