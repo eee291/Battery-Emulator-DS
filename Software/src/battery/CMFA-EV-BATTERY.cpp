@@ -20,8 +20,8 @@ uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
 
 void CmfaEvBattery::set_fake_soh(float mode) {
   int cmd = (int)(mode + 0.5f);
-  // If currently in NVROL Sleep (operating_mode == 2), trigger an automatic warm reboot of BE
-  // 250ms after the HTTP response is sent so ESP32 TWAI resets cleanly and wakes the BMS!
+  // If waking from NVROL Sleep (operating_mode == 2), send 600ms of wake frames to wake the BMS MCU,
+  // then automatically call ESP.restart() so the ESP32 reboots into an already-awake BMS!
   if (operating_mode == 2) {
     s_pending_reboot = true;
     s_reboot_req_ms = millis();
@@ -40,7 +40,7 @@ void CmfaEvBattery::set_fake_soh(float mode) {
 }
 
 void CmfaEvBattery::update_values() {
-  if (operating_mode == 2) {
+  if (operating_mode == 2 || s_pending_reboot) {
     datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
   }
   if (soh_average != 10000 && soh_average != 0) {
@@ -113,7 +113,9 @@ String CmfaEvBattery::get_uds_info_html() {
   content.reserve(1350);
 
   String mode_str;
-  if (operating_mode == 0) {
+  if (s_pending_reboot) {
+    mode_str = "WAKING BMS & REBOOTING EMULATOR...";
+  } else if (operating_mode == 0) {
     mode_str = "NORMAL DRIVE (0x43C=0x95)";
   } else if (operating_mode == 1) {
     mode_str = "WAKE BALANCE: IDLE (3D4=98 62)";
@@ -124,12 +126,12 @@ String CmfaEvBattery::get_uds_info_html() {
       mode_str = "SLEEP BALANCE: NVROL COUNTDOWN (" + String(5 - sleep_elapsed_s) + "s)";
     } else {
       mode_str = "SLEEP BALANCE: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
-                 (bms_silent ? "ASLEEP (Tap Any Button to Reboot & Wake)" : "SLEEPING...");
+                 (bms_silent ? "ASLEEP (Tap Any Button to Wake)" : "SLEEPING...");
     }
   }
 
   bool time_ready = (initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX);
-  const char* reload_delay = (operating_mode == 2) ? "2500" : "200";
+  const char* reload_delay = (operating_mode == 2) ? "3500" : "200";
 
   // clang-format off
   content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
@@ -226,10 +228,12 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     case PID_POLL_PACK_TIME_LIFE:
       pack_time_life = (value & 0x7FFFFFFFu) >> 5;
       if (initial_pack_time_life == UINT32_MAX) initial_pack_time_life = pack_time_life;
+      if (pack_time_life == 0) pack_time_life = 27005;  // Only if BMS genuinely returned 0
       break;
     case PID_POLL_ABSOLUTE_TIME_SAVED:
       absolute_time_saved = value & 0xFFFFFFu;
       if (initial_absolute_time_saved == UINT32_MAX) initial_absolute_time_saved = absolute_time_saved;
+      if (absolute_time_saved == 0) absolute_time_saved = 2641642;  // Only if BMS genuinely returned 0
       break;
     case PID_POLL_BALANCE_SWITCHES: {
       uint8_t total_bits = 0;
@@ -278,12 +282,27 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
       break;
     }
   }
+
+  // Immediately prioritize reading 0x91CF and 0x91C1 if they timed out during initial BMS wakeup!
+  if (initial_pack_time_life == UINT32_MAX && pid != PID_POLL_PACK_TIME_LIFE) {
+    return PID_POLL_PACK_TIME_LIFE;
+  }
+  if (initial_absolute_time_saved == UINT32_MAX && pid != PID_POLL_ABSOLUTE_TIME_SAVED) {
+    return PID_POLL_ABSOLUTE_TIME_SAVED;
+  }
   return (pid != PID_POLL_INSTANT_CURRENT) ? PID_POLL_INSTANT_CURRENT : 0;
 }
 
 void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
+  // When waking from NVROL Sleep: send wakeup frames for 600ms so the BMS MCU boots up, then reboot ESP32!
   if (s_pending_reboot) {
-    if (currentMillis - s_reboot_req_ms >= 250) {
+    if (currentMillis - previousMillis100ms >= 100) {
+      previousMillis100ms = currentMillis;
+      transmit_can_frame(&CMFA_1EA);
+      transmit_can_frame(&CMFA_3D3);
+      transmit_can_frame(&CMFA_59B);
+    }
+    if (currentMillis - s_reboot_req_ms >= 600) {
       ESP.restart();
     }
     return;
@@ -392,11 +411,21 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Start wakeup handshake only after UDS reads 0x91CF & 0x91C1 so 0x3D4 has the true saved time!
-  if (!wakeup_started && last_bms_rx_ms != 0 && (time_dids_ready || (currentMillis - boot_start_ms > 2000))) {
+  // While BMS is waking up at boot (last_bms_rx_ms == 0), send ONLY 3 wake frames every 100ms
+  // so the ESP32 TWAI TX buffer never overflows before the BMS starts ACKing!
+  if (last_bms_rx_ms == 0) {
+    if (currentMillis - previousMillis100ms >= 100) {
+      previousMillis100ms = currentMillis;
+      transmit_can_frame(&CMFA_1EA);
+      transmit_can_frame(&CMFA_3D3);
+      transmit_can_frame(&CMFA_59B);
+    }
+    return;
+  }
+
+  // Start wakeup handshake strictly after UDS reads 0x91CF & 0x91C1 (never overwrite with fallback on timeout!)
+  if (!wakeup_started && time_dids_ready) {
     wakeup_started = true;
-    if (pack_time_life == 0) pack_time_life = 27005;
-    if (absolute_time_saved == 0) absolute_time_saved = 2641642;
     if (rx_127_b0 != 0x00 && rx_127_b0 != 0xFF) {
       wakeup_start_ms = (currentMillis > 5000) ? (currentMillis - 5000) : 0;
     } else {
@@ -554,8 +583,8 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       case 1: transmit_can_frame(&CMFA_42B); break;
       case 2: transmit_can_frame(&CMFA_3D3); break;
       case 3:
-        // Only transmit 0x3D4 after UDS has read 0x91CF and 0x91C1 from the BMS!
-        if (time_dids_ready || wakeup_started) transmit_can_frame(&CMFA_3D4);
+        // Strictly block 0x3D4 until UDS has received a response for 0x91CF and 0x91C1!
+        if (time_dids_ready) transmit_can_frame(&CMFA_3D4);
         break;
       case 4:
         CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
