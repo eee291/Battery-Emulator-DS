@@ -563,11 +563,6 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
     case PID_HVIL_STATE: pid_hvil_state = value; break;
     case PID_BMS_STATE: pid_bms_state = value; break;
     case PID_DATE_OF_MANUFACTURE: pid_date_of_manufacture = value; break;
-    case PID_BATTERY_SERIAL:
-      if (length >= 14) {
-        memcpy(pid_battery_serial, data, length > 15 ? 15 : length);
-      }
-      break;
     default:
       break;
   }
@@ -674,7 +669,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
 
   bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (HV_BATT_REAL_VOLT_HD > 200);
 
-  // 5. UDS PID polling & Read/Erase DTC (called every loop so Read DTC & ISO-TP Flow Control work immediately!)
+  // 5. UDS PID polling & Read/Erase DTC (called every loop!)
   if (!reset_active) {
     transmit_uds_can(currentMillis);
   }
@@ -708,13 +703,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   }
 
   // ============================================================================
-  // 7. Proven 5 ms Micro-Slice Scheduler (verified 10.0 / 40.0 / 50.0 / 100.0 / 500.0 / 1000.0 ms!)
+  // 7. Proven 5 ms Micro-Slice Scheduler
   // ============================================================================
   if (currentMillis - previousMillis10 >= 5) {
     previousMillis10 = currentMillis;
-    slice_5ms = (slice_5ms + 1) % 200;  // 200 * 5ms = 1000ms full cycle
+    slice_5ms = (slice_5ms + 1) % 200;
 
-    // Even 5ms ticks (every 10ms): send 0x1F8 + 0x186 (+ 0x342 every 40ms)
     if ((slice_5ms & 1) == 0) {
       counter_10ms = (counter_10ms + 1) & 0x0F;
       if (hv_bus_active) {
@@ -745,7 +739,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         transmit_can_frame(&TX_342);
       }
     } else {
-      // Odd 5ms ticks: send 0x17B + 0x27A (50ms) + staggered 100ms/500ms/1000ms slot
       apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       transmit_can_frame(&TX_17B);
 
@@ -823,8 +816,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_482);
           break;
         case 8:
-          // Reserved for 1000ms Network Management frame 0x591
-          if (slice_5ms == 97) {
+          if (slice_5ms == 97) {  // 1000 ms Network Management frame
             transmit_can_frame(&TX_591);
           }
           break;
@@ -865,7 +857,7 @@ void EcmpBattery::setup(void) {
   datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
   datalayer.system.status.battery_allows_contactor_closing = true;
 
-  // UDS diagnostics on 0x6B4 (req) / 0x694 (rsp) — only eCMP v2 supported PIDs
+  // UDS diagnostics on 0x6B4 (req) / 0x694 (rsp) — ONLY fast single-frame PIDs (no 0xF18C multi-frame hang!)
   setup_uds(0x6B4, 0x694);
   static const uint16_t pid_scan_list[] = {
       PID_WELD_CHECK,
@@ -878,7 +870,6 @@ void EcmpBattery::setup(void) {
       PID_12V,
       PID_HVIL_STATE,
       PID_BMS_STATE,
-      PID_BATTERY_SERIAL,
       PID_DATE_OF_MANUFACTURE,
   };
   set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
