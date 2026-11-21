@@ -4,6 +4,12 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
+// Live JDD fault code broadcast from BMS on 0x774 (e.g., 99 05 62 16 -> P0562-16)
+static uint8_t jdd_dtc_b0 = 0;
+static uint8_t jdd_dtc_b1 = 0;
+static uint8_t jdd_dtc_ftb = 0;
+static bool jdd_dtc_valid = false;
+
 // Universal Stellantis eCMP v2 4-bit PSA nibble-sum checksum
 //   checksum = (0xF - sum(CAN_ID_nibbles) - sum(payload_nibbles_except_chk)) & 0xF
 static void apply_psa_checksum(CAN_frame& frame, uint8_t byte_idx, uint8_t counter, bool cnt_in_high_nibble) {
@@ -68,7 +74,6 @@ void EcmpBattery::update_values() {
 
   for (uint8_t i = 0; i < num_cells; i++) {
     uint16_t mv = cellvoltages[i];
-    // Strictly reject 3000 mV (0x0BB8) wakeup/unused-slot sentinel so it never triggers a false deviation fault
     if (mv > 3000 && mv <= 4500) {
       datalayer_battery->status.cell_voltages_mV[i] = mv;
       sum_cells_mV += mv;
@@ -92,8 +97,7 @@ void EcmpBattery::update_values() {
     datalayer_battery->status.cell_max_voltage_mV = 3700;
   }
 
-  // Pack Voltage (dV): use 0x373 ONLY when contactors are CLOSED and >300V so decaying bus voltage
-  // during turn-off doesn't trip an undervoltage alarm; otherwise estimate from valid cell voltages.
+  // Pack Voltage (dV): use 0x373 ONLY when contactors are CLOSED and >300V; otherwise estimate from cells
   if (CONTACTORS_STATE == 2 && HV_BATT_REAL_VOLT_HD > 3000) {
     datalayer_battery->status.voltage_dV = HV_BATT_REAL_VOLT_HD;
   } else if (valid_cell_count > 0 && sum_cells_mV > 0) {
@@ -136,7 +140,6 @@ void EcmpBattery::update_values() {
   bool found_temp = false;
   for (uint8_t i = 0; i < num_temps; i++) {
     if (celltemp_valid[i]) {
-      // Ignore lingering 25C (0x41) power-on default if 0x583 confirms pack minimum temp is < 18C
       if (celltemps[i] == 25 && TEMPERATURE_MINIMUM_C < 18) {
         continue;
       }
@@ -223,6 +226,19 @@ String EcmpBattery::get_uds_info_html() {
   }
   content << "</h4>";
 
+  content << "<h4>Live BMS Fault (0x774): ";
+  if (jdd_dtc_valid) {
+    const char prefixes[4] = {'P', 'C', 'B', 'U'};
+    char dtc_buf[16];
+    snprintf(dtc_buf, sizeof(dtc_buf), "%c%X%X%02X-%02X",
+             prefixes[(jdd_dtc_b0 >> 6) & 0x03], (jdd_dtc_b0 >> 4) & 0x03,
+             jdd_dtc_b0 & 0x0F, jdd_dtc_b1, jdd_dtc_ftb);
+    content << dtc_buf;
+  } else {
+    content << "None";
+  }
+  content << "</h4>";
+
   content << "<h4>Contactor Opening Reason (0x583): ";
   switch (CONTACTOR_OPENING_REASON) {
     case 0: content << "No error"; break;
@@ -252,12 +268,9 @@ String EcmpBattery::get_uds_info_html() {
   H4_COND("UDS Contactor Status", pid_contactor_status, 255, "");
   H4_COND("UDS Reason Open", pid_reason_open, 255, "");
   H4_COND("UDS Weld Check", pid_welding_detection, 255, "");
-  H4_COND("UDS Crash Counter", pid_crash_counter, 255, "");
   H4_COND("UDS Wire Crash", pid_wire_crash, 255, "");
   H4_COND("UDS HVIL State", pid_hvil_state, 255, "");
   H4_COND("UDS BMS State", pid_bms_state, 255, "");
-  H4_COND("UDS Most Critical Fault", pid_most_critical_fault, 255, "");
-  H4_COND("UDS Contactor Cycles", pid_contactor_closing_counter, 255, "");
 
   H4_BOOL("Alert Battery", ALERT_BATT);
   H4_BOOL("Alert Low SOC", ALERT_LOW_SOC);
@@ -316,7 +329,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         for (uint8_t k = 0; k < 7; k++) {
           uint8_t idx = mux * 7 + k;
           uint8_t raw = rx_frame.data.u8[1 + k];
-          // Ignore 0x28 (0C unused channel) and 0x41 (25C boot init default when 0x583 confirms cold pack)
           if (idx < NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY && idx < 56 && raw < 0xFA && raw != 0x28) {
             if (raw == 0x41 && TEMPERATURE_MINIMUM_C < 18) {
               continue;
@@ -423,7 +435,9 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     case 0x583:  // 1000ms: Alerts, Contactor Opening Reason, Temp sensor count, Cell count
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 7) {
-        TEMPERATURE_MINIMUM_C = static_cast<int8_t>(static_cast<int16_t>(rx_frame.data.u8[2]) - 40);
+        if (rx_frame.data.u8[2] < 0xFA) {
+          TEMPERATURE_MINIMUM_C = static_cast<int8_t>(static_cast<int16_t>(rx_frame.data.u8[2]) - 40);
+        }
         ALERT_BATT = (rx_frame.data.u8[3] & 0x80) != 0;
         ALERT_TEMP_DIFF = (rx_frame.data.u8[3] & 0x40) != 0;
         ALERT_HIGH_TEMP = (rx_frame.data.u8[3] & 0x20) != 0;
@@ -436,14 +450,14 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         ALERT_CELL_POOR_CONSIST = (rx_frame.data.u8[4] & 0x40) != 0;
         ALERT_OVERCHARGE = (rx_frame.data.u8[4] & 0x20) != 0;
         CONTACTOR_OPENING_REASON = (rx_frame.data.u8[4] & 0x1C) >> 2;
-        NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY = rx_frame.data.u8[5];
-        NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY = rx_frame.data.u8[6];
-        if (NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY > 0 && NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY <= 56) {
+        if (rx_frame.data.u8[5] > 0 && rx_frame.data.u8[5] <= 56) {
+          NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY = rx_frame.data.u8[5];
           for (uint8_t i = NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY; i < 56; i++) {
             celltemp_valid[i] = false;
           }
         }
-        if (NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY >= 80 && NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY <= 108) {
+        if (rx_frame.data.u8[6] >= 80 && rx_frame.data.u8[6] <= 108) {
+          NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY = rx_frame.data.u8[6];
           for (uint8_t i = NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY; i < 108; i++) {
             cellvoltages[i] = 0;
           }
@@ -465,6 +479,16 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC >= 2) {
         HV_BATT_SOH = (rx_frame.data.u8[0] << 4) | (rx_frame.data.u8[1] >> 4);
+      }
+      break;
+
+    case 0x774:  // Stellantis JDD live fault broadcast: 99 [B0] [B1] [FTB] FF FF FF FF
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (rx_frame.DLC >= 4 && rx_frame.data.u8[0] == 0x99 && rx_frame.data.u8[1] != 0xFF) {
+        jdd_dtc_b0 = rx_frame.data.u8[1];
+        jdd_dtc_b1 = rx_frame.data.u8[2];
+        jdd_dtc_ftb = rx_frame.data.u8[3];
+        jdd_dtc_valid = true;
       }
       break;
 
@@ -534,13 +558,10 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
     case PID_INSULATION_NEG: pid_insulation_res_neg = value; break;
     case PID_INSULATION_POS: pid_insulation_res_pos = value; break;
     case PID_INSULATION_RES: pid_insulation_res = value; break;
-    case PID_CRASH_COUNTER: pid_crash_counter = value; break;
     case PID_WIRE_CRASH: pid_wire_crash = value; break;
     case PID_12V: pid_12v = value; break;
     case PID_HVIL_STATE: pid_hvil_state = value; break;
     case PID_BMS_STATE: pid_bms_state = value; break;
-    case PID_MOST_CRITICAL_FAULT: pid_most_critical_fault = value; break;
-    case PID_CONTACTOR_CLOSING_COUNTER: pid_contactor_closing_counter = value; break;
     case PID_DATE_OF_MANUFACTURE: pid_date_of_manufacture = value; break;
     case PID_BATTERY_SERIAL:
       if (length >= 14) {
@@ -558,7 +579,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static uint8_t slice_5ms = 0;
   static unsigned long first_rx_ms = 0;
 
-  // 1. If BMS hasn't been seen yet (or went to CAN sleep), send a single gentle wakeup ping every 100ms
+  // 1. If BMS hasn't been seen yet, send a gentle wakeup ping every 100ms
   if (datalayer_battery->status.CAN_battery_still_alive == 0) {
     first_rx_ms = 0;
     if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
@@ -653,7 +674,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
 
   bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (HV_BATT_REAL_VOLT_HD > 200);
 
-  // 5. 250 ms UDS reset state machines
+  // 5. UDS PID polling & Read/Erase DTC (called every loop so Read DTC & ISO-TP Flow Control work immediately!)
+  if (!reset_active) {
+    transmit_uds_can(currentMillis);
+  }
+
+  // 6. 250 ms UDS reset state machines
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
@@ -682,13 +708,13 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   }
 
   // ============================================================================
-  // 6. Ultra-Gentle 5 ms Micro-Slice Scheduler (NEVER sends more than 2-3 frames per call!)
+  // 7. Proven 5 ms Micro-Slice Scheduler (verified 10.0 / 40.0 / 50.0 / 100.0 / 500.0 / 1000.0 ms!)
   // ============================================================================
   if (currentMillis - previousMillis10 >= 5) {
     previousMillis10 = currentMillis;
     slice_5ms = (slice_5ms + 1) % 200;  // 200 * 5ms = 1000ms full cycle
 
-    // Even 5ms ticks (0, 2, 4.. -> every 10ms): send 0x1F8 + 0x186 (2 frames)
+    // Even 5ms ticks (every 10ms): send 0x1F8 + 0x186 (+ 0x342 every 40ms)
     if ((slice_5ms & 1) == 0) {
       counter_10ms = (counter_10ms + 1) & 0x0F;
       if (hv_bus_active) {
@@ -706,8 +732,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       transmit_can_frame(&TX_1F8);
       transmit_can_frame(&TX_186);
 
-      // Every 40ms (slice_5ms % 8 == 0): send 0x342 (1 frame -> total 3 frames)
-      if ((slice_5ms % 8) == 0) {
+      if ((slice_5ms % 8) == 0) {  // Every 40ms
         counter_40ms = (counter_40ms + 1) & 0x0F;
         if (cmd_state == CMD_IDLE) {
           TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
@@ -720,12 +745,11 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         transmit_can_frame(&TX_342);
       }
     } else {
-      // Odd 5ms ticks (1, 3, 5.. -> every 10ms offset by 5ms): send 0x17B + 1 staggered 100ms frame (2 frames!)
+      // Odd 5ms ticks: send 0x17B + 0x27A (50ms) + staggered 100ms/500ms/1000ms slot
       apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       transmit_can_frame(&TX_17B);
 
-      // Every 50ms on odd tick (slice_5ms % 10 == 5): send 0x27A (Keep Byte 4 = 0x20 AWAKE even in IDLE!)
-      if ((slice_5ms % 10) == 5) {
+      if ((slice_5ms % 10) == 5) {  // Every 50ms: ALWAYS keep Byte 4 = 0x20 so BMS never hits 3s CAN sleep!
         if (cmd_state == CMD_IDLE) {
           TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
         } else if (cmd_state == CMD_WAKE_EDGE) {
@@ -742,7 +766,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         transmit_can_frame(&TX_27A);
       }
 
-      // 100ms cycle has 10 odd ticks ((slice_5ms / 2) % 10 == 0..9): send 1 or 2 frames per odd tick
       uint8_t odd_slot = (slice_5ms / 2) % 10;
       switch (odd_slot) {
         case 0:
@@ -800,8 +823,9 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_482);
           break;
         case 8:
-          if (!reset_active) {
-            transmit_uds_can(currentMillis);
+          // Reserved for 1000ms Network Management frame 0x591
+          if (slice_5ms == 97) {
+            transmit_can_frame(&TX_591);
           }
           break;
         case 9:
@@ -809,7 +833,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
             counter_500ms = (counter_500ms + 1) & 0x0F;
             apply_psa_checksum(TX_531, 0, counter_500ms, false);
             transmit_can_frame(&TX_531);
-          } else if (slice_5ms == 59) {  // 1000 ms (Keep B4 = 0xE6 AWAKE even in IDLE!)
+          } else if (slice_5ms == 59) {  // 1000 ms (Keep B4 = 0xE6 AWAKE!)
             TX_402.data.u8[4] = 0xE6;
             TX_402.data.u8[6] = (cmd_state == CMD_CLOSED_HOLD) ? 0x22 : 0x00;
             transmit_can_frame(&TX_402);
@@ -841,7 +865,7 @@ void EcmpBattery::setup(void) {
   datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
   datalayer.system.status.battery_allows_contactor_closing = true;
 
-  // UDS diagnostics on 0x6B4 (req) / 0x694 (rsp)
+  // UDS diagnostics on 0x6B4 (req) / 0x694 (rsp) — only eCMP v2 supported PIDs
   setup_uds(0x6B4, 0x694);
   static const uint16_t pid_scan_list[] = {
       PID_WELD_CHECK,
@@ -850,13 +874,10 @@ void EcmpBattery::setup(void) {
       PID_INSULATION_NEG,
       PID_INSULATION_POS,
       PID_INSULATION_RES,
-      PID_CRASH_COUNTER,
       PID_WIRE_CRASH,
       PID_12V,
       PID_HVIL_STATE,
       PID_BMS_STATE,
-      PID_MOST_CRITICAL_FAULT,
-      PID_CONTACTOR_CLOSING_COUNTER,
       PID_BATTERY_SERIAL,
       PID_DATE_OF_MANUFACTURE,
   };
