@@ -8,13 +8,27 @@
 static constexpr uint8_t MAX_JDD_DTCS = 16;
 static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
 static uint8_t jdd_dtc_count = 0;
+static String reset_log = "Not run yet";
 
-// Additional eCMP v2 UDS reset frames (from e3008 braker/undervoltage/code clear logs)
+// Additional eCMP v2 UDS reset & JDD frames
 static constexpr CAN_frame ECMP_BREAKER_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDD, 0x0B}};
 static constexpr CAN_frame ECMP_UV_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDF, 0xFC}};
 static constexpr CAN_frame ECMP_UV_RESET_PROGRESS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x03, 0xDF, 0xFC}};
 static constexpr CAN_frame ECMP_CLEAR_DTCS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x14, 0xFF, 0xFF, 0xFF}};
 static constexpr CAN_frame ECMP_DIAG_STOP = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x10, 0x01}};
+static constexpr CAN_frame TX_55F = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x55F, .data = {0x82}};
+
+static void log_reset_step(const char* label, const CAN_frame& rx) {
+  char buf[32];
+  if (rx.data.u8[1] == 0x7F) {
+    snprintf(buf, sizeof(buf), "%s:NRC(%02X) ", label, rx.data.u8[3]);
+  } else if (rx.data.u8[1] == 0x71 && rx.data.u8[2] == 0x03) {
+    snprintf(buf, sizeof(buf), "%s:OK(%02X) ", label, rx.data.u8[5]);
+  } else {
+    snprintf(buf, sizeof(buf), "%s:%02X ", label, rx.data.u8[1]);
+  }
+  reset_log += buf;
+}
 
 // Universal Stellantis eCMP v2 4-bit PSA nibble-sum checksum
 //   checksum = (0xF - sum(CAN_ID_nibbles) - sum(payload_nibbles_except_chk)) & 0xF
@@ -250,6 +264,8 @@ String EcmpBattery::get_uds_info_html() {
   }
   content << "</h4>";
 
+  content << "<h4>Last Reset Log: " << reset_log << "</h4>";
+
   content << "<h4>Contactor Opening Reason (0x583): ";
   switch (CONTACTOR_OPENING_REASON) {
     case 0: content << "No error"; break;
@@ -294,7 +310,7 @@ String EcmpBattery::get_uds_info_html() {
   H4_BOOL("Alert Cell Undervoltage", ALERT_CELL_UNDERVOLTAGE);
   H4_BOOL("Alert Cell Poor Consistency", ALERT_CELL_POOR_CONSIST);
 
-  content << "<h4>Click 'Perform contactor reset' to run Contactor+Breaker+UV Reset + Erase ALL DTCs:</h4>";
+  content << "<h4>Click 'Perform contactor reset' to run DD35+DD0B+DFFC -> 1001 -> Erase DTC (14FFFFFF):</h4>";
 
 #undef H4_COND
 #undef H4_BOOL
@@ -513,35 +529,52 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
     }
 
-    case 0x694:  // Full chained UDS reset responses (DD35 -> DD0B -> DFFC -> 14 FF FF FF -> 10 01)
+    case 0x694:  // Full chained UDS reset: 1003 -> DD35 -> DD0B -> DFFC -> 1001 -> 14 FF FF FF
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (UserRequestContactorReset) {
         uint8_t sid = rx_frame.data.u8[1];
         uint8_t sub = rx_frame.data.u8[2];
-        bool is_nrc_not_busy = (sid == 0x7F && rx_frame.data.u8[3] != 0x78);
+        bool is_busy = (sid == 0x7F && rx_frame.data.u8[3] == 0x78);
+        if (is_busy) {
+          break;  // Wait for real response after ResponsePending (0x78)
+        }
+        bool is_nrc = (sid == 0x7F);
 
-        if (ContactorResetStatemachine == 1 && sid == 0x50 && sub == 0x03) {
-          ContactorResetStatemachine = 2;  // Start DD35 Contactor Reset
-        } else if (ContactorResetStatemachine == 3 && (sid == 0x71 || is_nrc_not_busy)) {
+        if (ContactorResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1003", rx_frame);
+          ContactorResetStatemachine = (sid == 0x50) ? 2 : 14;
+        } else if (ContactorResetStatemachine == 3 && (sid == 0x71 || is_nrc)) {
+          if (is_nrc) log_reset_step("DD35", rx_frame);
           ContactorResetStatemachine = (sid == 0x71) ? 4 : 6;
-        } else if (ContactorResetStatemachine == 5) {
+        } else if (ContactorResetStatemachine == 5 && (sid == 0x71 || is_nrc)) {
           if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
             ContactorResetStatemachine = 4;  // Poll DD35 again
-          } else if (sid == 0x71 || is_nrc_not_busy) {
-            ContactorResetStatemachine = 6;  // Proceed to DD0B Breaker Clear
+          } else {
+            log_reset_step("DD35", rx_frame);
+            ContactorResetStatemachine = 6;
           }
-        } else if (ContactorResetStatemachine == 7 && (sid == 0x71 || is_nrc_not_busy)) {
-          ContactorResetStatemachine = 8;  // Proceed to DFFC Undervoltage Clear
-        } else if (ContactorResetStatemachine == 9 && (sid == 0x71 || is_nrc_not_busy)) {
+        } else if (ContactorResetStatemachine == 7 && (sid == 0x71 || is_nrc)) {
+          log_reset_step("DD0B", rx_frame);
+          ContactorResetStatemachine = 8;
+        } else if (ContactorResetStatemachine == 9 && (sid == 0x71 || is_nrc)) {
+          if (is_nrc) log_reset_step("DFFC", rx_frame);
           ContactorResetStatemachine = (sid == 0x71) ? 10 : 12;
-        } else if (ContactorResetStatemachine == 11) {
+        } else if (ContactorResetStatemachine == 11 && (sid == 0x71 || is_nrc)) {
           if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
             ContactorResetStatemachine = 10;  // Poll DFFC again
-          } else if (sid == 0x71 || is_nrc_not_busy) {
-            ContactorResetStatemachine = 12;  // Proceed to 14 FF FF FF Erase ALL DTCs!
+          } else {
+            log_reset_step("DFFC", rx_frame);
+            ContactorResetStatemachine = 12;
           }
-        } else if (ContactorResetStatemachine == 13 && (sid == 0x54 || is_nrc_not_busy)) {
-          ContactorResetStatemachine = 14;  // Exit session (10 01) & clear 0x774 display list
+        } else if (ContactorResetStatemachine == 13 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1001", rx_frame);
+          ContactorResetStatemachine = 14;  // Now in Default Session -> send 14 FF FF FF!
+        } else if (ContactorResetStatemachine == 15 && (sid == 0x54 || is_nrc)) {
+          log_reset_step("14FF", rx_frame);
+          jdd_dtc_count = 0;  // Clear 0x774 list so only newly-active faults appear!
+          UserRequestContactorReset = false;
+          ContactorResetStatemachine = COMPLETED_STATE;
+          timeSpentContactorReset = COMPLETED_STATE;
         }
       } else if (UserRequestCollisionReset) {
         if (rx_frame.data.u8[0] == 0x06 && rx_frame.data.u8[1] == 0x50 && rx_frame.data.u8[2] == 0x03) {
@@ -605,6 +638,7 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
   static uint8_t slice_5ms = 0;
+  static uint8_t sec_counter = 0;
   static unsigned long first_rx_ms = 0;
 
   // 1. If BMS hasn't been seen yet, send a gentle wakeup ping every 100ms
@@ -707,26 +741,41 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     transmit_uds_can(currentMillis);
   }
 
-  // 6. 250 ms UDS reset state machines (Contactor Reset chains DD35 + DD0B + DFFC + 14 FF FF FF!)
+  // 6. 250 ms UDS reset state machines: 1003 -> DD35 -> DD0B -> DFFC -> 1001 -> 14 FF FF FF
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
-      if (ContactorResetStatemachine == 0) { transmit_can_frame(&ECMP_DIAG_START); ContactorResetStatemachine = 1; }
-      else if (ContactorResetStatemachine == 2) { transmit_can_frame(&ECMP_CONTACTOR_RESET_START); ContactorResetStatemachine = 3; }
-      else if (ContactorResetStatemachine == 4) { transmit_can_frame(&ECMP_CONTACTOR_RESET_PROGRESS); ContactorResetStatemachine = 5; }
-      else if (ContactorResetStatemachine == 6) { transmit_can_frame(&ECMP_BREAKER_RESET_START); ContactorResetStatemachine = 7; }
-      else if (ContactorResetStatemachine == 8) { transmit_can_frame(&ECMP_UV_RESET_START); ContactorResetStatemachine = 9; }
-      else if (ContactorResetStatemachine == 10) { transmit_can_frame(&ECMP_UV_RESET_PROGRESS); ContactorResetStatemachine = 11; }
-      else if (ContactorResetStatemachine == 12) { transmit_can_frame(&ECMP_CLEAR_DTCS); ContactorResetStatemachine = 13; }
-      else if (ContactorResetStatemachine == 14) {
-        transmit_can_frame(&ECMP_DIAG_STOP);
-        jdd_dtc_count = 0;  // Clear 0x774 display list so only active returning faults appear!
+      if (ContactorResetStatemachine == 0) {
+        reset_log = "";
+        transmit_can_frame(&ECMP_DIAG_START);
+        ContactorResetStatemachine = 1;
+      } else if (ContactorResetStatemachine == 2) {
+        transmit_can_frame(&ECMP_CONTACTOR_RESET_START);
+        ContactorResetStatemachine = 3;
+      } else if (ContactorResetStatemachine == 4) {
+        transmit_can_frame(&ECMP_CONTACTOR_RESET_PROGRESS);
+        ContactorResetStatemachine = 5;
+      } else if (ContactorResetStatemachine == 6) {
+        transmit_can_frame(&ECMP_BREAKER_RESET_START);
+        ContactorResetStatemachine = 7;
+      } else if (ContactorResetStatemachine == 8) {
+        transmit_can_frame(&ECMP_UV_RESET_START);
+        ContactorResetStatemachine = 9;
+      } else if (ContactorResetStatemachine == 10) {
+        transmit_can_frame(&ECMP_UV_RESET_PROGRESS);
+        ContactorResetStatemachine = 11;
+      } else if (ContactorResetStatemachine == 12) {
+        transmit_can_frame(&ECMP_DIAG_STOP);  // Exit to Default Session BEFORE 14 FF FF FF!
+        ContactorResetStatemachine = 13;
+      } else if (ContactorResetStatemachine == 14) {
+        transmit_can_frame(&ECMP_CLEAR_DTCS);
+        ContactorResetStatemachine = 15;
+      }
+      if (++timeSpentContactorReset > 80) {
+        reset_log += "TIMEOUT";
         UserRequestContactorReset = false;
         ContactorResetStatemachine = COMPLETED_STATE;
         timeSpentContactorReset = COMPLETED_STATE;
-      }
-      if (++timeSpentContactorReset > 80) {
-        UserRequestContactorReset = false; ContactorResetStatemachine = COMPLETED_STATE; timeSpentContactorReset = COMPLETED_STATE;
       }
     } else if (UserRequestCollisionReset) {
       if (CollisionResetStatemachine == 0) { transmit_can_frame(&ECMP_DIAG_START); CollisionResetStatemachine = 1; }
@@ -747,7 +796,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   }
 
   // ============================================================================
-  // 7. Proven 5 ms Micro-Slice Scheduler (+ All 12 BSI/VCU/OBC frames, max 4 frames/call!)
+  // 7. Proven 5 ms Micro-Slice Scheduler (+ All 12 BSI/VCU/OBC frames + JDD 0x55F)
   // ============================================================================
   if (currentMillis - previousMillis10 >= 5) {
     previousMillis10 = currentMillis;
@@ -813,7 +862,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
 
       uint8_t odd_slot = (slice_5ms / 2) % 10;
       switch (odd_slot) {
-        case 0:  // 100ms: 0x448 + 0x0A6 (BSI)
+        case 0:
           counter_100ms = (counter_100ms + 1) & 0x0F;
           if (cmd_state == CMD_IDLE || cmd_state == CMD_WAKE_EDGE) {
             TX_448.data.u8[1] = 0x00;
@@ -826,7 +875,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_448);
           transmit_can_frame(&TX_0A6);
           break;
-        case 1:  // 100ms: 0x398 + 0x281
+        case 1:
           TX_398.data.u8[1] = hv_bus_active ? 0x1E : 0x00;
           if (cmd_state == CMD_CLOSED_HOLD) {
             TX_281.data = {0x00, 0x5B, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00};
@@ -840,32 +889,32 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_398);
           transmit_can_frame(&TX_281);
           break;
-        case 2:  // 100ms: 0x422 + 0x31D (BSI)
+        case 2:
           TX_422.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x10 : 0x00;
           apply_psa_checksum(TX_422, 0, counter_100ms, false);
           apply_psa_checksum(TX_31D, 7, counter_100ms, true);
           transmit_can_frame(&TX_422);
           transmit_can_frame(&TX_31D);
           break;
-        case 3:  // 100ms: 0x441 + 0x458
+        case 3:
           apply_psa_checksum(TX_441, 0, counter_100ms, false);
           apply_psa_checksum(TX_458, 0, counter_100ms, false);
           transmit_can_frame(&TX_441);
           transmit_can_frame(&TX_458);
           break;
-        case 4:  // 100ms: 0x4D1 + 0x4F1
+        case 4:
           TX_4F1.data.u8[5] = hv_bus_active ? 0x20 : 0x00;
           apply_psa_checksum(TX_4D1, 0, counter_100ms, false);
           apply_psa_checksum(TX_4F1, 0, counter_100ms, false);
           transmit_can_frame(&TX_4D1);
           transmit_can_frame(&TX_4F1);
           break;
-        case 5:  // 100ms: 0x526 + 0x382
+        case 5:
           TX_526.data.u8[3] = hv_bus_active ? 0x06 : 0x00;
           transmit_can_frame(&TX_526);
           transmit_can_frame(&TX_382);
           break;
-        case 6:  // 100ms: 0x541 + 0x31E (BSI)
+        case 6:
           if (cmd_state == CMD_CLOSED_HOLD) {
             TX_541.data = {0x00, 0x39, 0x9C, 0x07, 0xD8, 0x9C, 0x40, 0x00};
           } else {
@@ -876,12 +925,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_541);
           transmit_can_frame(&TX_31E);
           break;
-        case 7:  // 100ms: 0x3E2 + 0x482
+        case 7:
           TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
           transmit_can_frame(&TX_3E2);
           transmit_can_frame(&TX_482);
           break;
-        case 8:  // 100ms: 0x501 (OBC) + 0x586 (VCU)
+        case 8:
           if (cmd_state == CMD_CLOSED_HOLD) {
             TX_501.data = {0x00, 0x19, 0xE0, 0x4C, 0xFA, 0x00, 0x00, 0x41};
           } else {
@@ -893,23 +942,23 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_501);
           transmit_can_frame(&TX_586);
           break;
-        case 9:  // 500ms & 1000ms spread cleanly across 10 sub-ticks (max 2 frames)
-          if (slice_5ms == 19 || slice_5ms == 119) {  // 500 ms: 0x531 + 0x0AE (BSI)
+        case 9:
+          if (slice_5ms == 19 || slice_5ms == 119) {  // 500 ms
             counter_500ms = (counter_500ms + 1) & 0x0F;
             apply_psa_checksum(TX_531, 0, counter_500ms, false);
             transmit_can_frame(&TX_531);
             transmit_can_frame(&TX_0AE);
-          } else if (slice_5ms == 59) {  // 1000 ms group 1: 0x402 + 0x551
+          } else if (slice_5ms == 59) {  // 1000 ms group 1
             counter_1000ms = (counter_1000ms + 1) & 0x0F;
             TX_402.data.u8[4] = 0xE6;
             TX_402.data.u8[6] = (cmd_state == CMD_CLOSED_HOLD) ? 0x22 : 0x00;
             transmit_can_frame(&TX_402);
             transmit_can_frame(&TX_551);
-          } else if (slice_5ms == 99) {  // 1000 ms group 2: 0x591 + 0x5A6 (BSI)
+          } else if (slice_5ms == 99) {  // 1000 ms group 2
             apply_psa_checksum(TX_5A6, 3, counter_1000ms, false);
             transmit_can_frame(&TX_591);
             transmit_can_frame(&TX_5A6);
-          } else if (slice_5ms == 159) {  // 1000 ms group 3: 0x552 + 0x5C6 (BSI)
+          } else if (slice_5ms == 159) {  // 1000 ms group 3
             ticks_552 += 10;
             TX_552.data.u8[0] = (ticks_552 >> 24) & 0xFF;
             TX_552.data.u8[1] = (ticks_552 >> 16) & 0xFF;
@@ -917,8 +966,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
             TX_552.data.u8[3] = ticks_552 & 0xFF;
             transmit_can_frame(&TX_552);
             transmit_can_frame(&TX_5C6);
-          } else if (slice_5ms == 199) {  // 1000 ms group 4: 0x786
+          } else if (slice_5ms == 199) {  // 1000 ms group 4 (+ JDD 0x55F every 5s)
             transmit_can_frame(&TX_786);
+            if (++sec_counter >= 5) {
+              sec_counter = 0;
+              transmit_can_frame(&TX_55F);
+            }
           }
           break;
       }
