@@ -538,10 +538,23 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 }
 
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
+  static bool auto_weld_reset_done = false;
+
+  // Auto-clear a false contactor weld latch once physical HV terminal voltage is proven < 20V
+  if (cmd_state == CMD_IDLE && CONTACTORS_STATE == 0 &&
+      HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200 &&
+      pid_welding_detection != 0 && pid_welding_detection != NOT_SAMPLED_YET &&
+      !auto_weld_reset_done && !UserRequestContactorReset) {
+    UserRequestContactorReset = true;
+    ContactorResetStatemachine = 0;
+    timeSpentContactorReset = 0;
+    auto_weld_reset_done = true;
+  }
+
   bool reset_active = UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset;
   bool want_open = (datalayer.system.status.system_status == FAULT) || reset_active;
 
-  // --- Contactor-closing state machine with post-close hold delay & automatic retry ---
+  // --- Contactor-closing state machine with 3.0s + <20V weld-check guard ---
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
       cmd_state = CMD_IDLE;
@@ -556,7 +569,10 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     switch (cmd_state) {
       case CMD_IDLE:
         closed_confirmed_ms = 0;
-        if (elapsed >= 2000 && datalayer_battery->status.CAN_battery_still_alive > 0) {
+        // Wait at least 3.0s AND until HV link voltage (<20V on 0x373 & 0x353) has fully bled down
+        // so we never interrupt the BMS's 2.55s staggered contactor weld check!
+        if (elapsed >= 3000 && datalayer_battery->status.CAN_battery_still_alive > 0 &&
+            HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200) {
           cmd_state = CMD_WAKE_EDGE;
           state_entered_ms = currentMillis;
         }
@@ -600,6 +616,9 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
+  // Keep secondary VCU/MCU status frames active while HV bus is still >20V during the 2.55s turn-off weld check
+  bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (HV_BATT_REAL_VOLT_HD > 200);
+
   // UDS PID polling & DTC reading
   if (!reset_active) {
     transmit_uds_can(currentMillis);
@@ -638,7 +657,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     previousMillis10 = currentMillis;
     counter_10ms = (counter_10ms + 1) & 0x0F;
 
-    if (cmd_state == CMD_CLOSED_HOLD) {
+    if (hv_bus_active) {
       TX_146.data = {0x00, 0x43, 0xAF, 0x24, 0x3A, 0xF2, 0xBC, 0x80};
       TX_186.data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x43, 0x80};
       TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x44, 0xAD, 0x13, 0x81};
@@ -703,7 +722,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     counter_30ms = (counter_30ms + 1) & 0x0F;
 
 #ifdef SIMULATE_FULL_CAR_ECMPV2
-    TX_421.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x3D : 0x3C;
+    TX_421.data.u8[5] = hv_bus_active ? 0x3D : 0x3C;
     apply_psa_checksum(TX_421, 0, counter_30ms, false);
     transmit_can_frame(&TX_421);
 #endif
@@ -740,7 +759,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     previousMillis50 = currentMillis;
 
     if (cmd_state == CMD_IDLE) {
-      if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 200) {
+      if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 250) {
         TX_27A.data = {0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
       } else {
         TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
@@ -772,11 +791,11 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       TX_448.data.u8[1] = 0x20;
     }
 
-    TX_398.data.u8[1] = (cmd_state == CMD_CLOSED_HOLD) ? 0x1E : 0x00;
+    TX_398.data.u8[1] = hv_bus_active ? 0x1E : 0x00;
     TX_422.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x10 : 0x00;
-    TX_4F1.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x20 : 0x00;
-    TX_526.data.u8[3] = (cmd_state == CMD_CLOSED_HOLD) ? 0x06 : 0x00;
-    TX_586.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x80 : 0x00;
+    TX_4F1.data.u8[5] = hv_bus_active ? 0x20 : 0x00;
+    TX_526.data.u8[3] = hv_bus_active ? 0x06 : 0x00;
+    TX_586.data.u8[5] = hv_bus_active ? 0x80 : 0x00;
     TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
 
     if (cmd_state == CMD_CLOSED_HOLD) {
