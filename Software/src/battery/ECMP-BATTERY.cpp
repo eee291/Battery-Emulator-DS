@@ -99,6 +99,9 @@ void EcmpBattery::update_values() {
   } else if (valid_cell_count > 0 && sum_cells_mV > 0) {
     uint32_t est_pack_mV = (sum_cells_mV / valid_cell_count) * num_cells;
     datalayer_battery->status.voltage_dV = static_cast<uint16_t>(est_pack_mV / 100);
+  } else if (CELL_MIN_MV_5A3 > 3000 && CELL_MAX_MV_5A3 > 3000) {
+    uint32_t avg_mv = (static_cast<uint32_t>(CELL_MIN_MV_5A3) + CELL_MAX_MV_5A3) / 2;
+    datalayer_battery->status.voltage_dV = static_cast<uint16_t>((avg_mv * num_cells) / 100);
   } else if (datalayer_battery->status.voltage_dV == 0) {
     datalayer_battery->status.voltage_dV = 3700;
   }
@@ -539,8 +542,19 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
+  static uint8_t slice_10ms = 0;
 
-  // Auto-clear a false contactor weld latch once physical HV terminal voltage is proven < 20V
+  // 1. Wait-for-RX Guard: Do NOT flood the ESP32 TWAI queue before the battery is awake and talking!
+  if (datalayer_battery->status.CAN_battery_still_alive == 0) {
+    if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
+      previousMillis100 = currentMillis;
+      TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+      transmit_can_frame(&TX_27A);
+    }
+    return;
+  }
+
+  // 2. Auto-clear a false contactor weld latch once physical HV terminal voltage is proven < 20V
   if (cmd_state == CMD_IDLE && CONTACTORS_STATE == 0 &&
       HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200 &&
       pid_welding_detection != 0 && pid_welding_detection != NOT_SAMPLED_YET &&
@@ -554,7 +568,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   bool reset_active = UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset;
   bool want_open = (datalayer.system.status.system_status == FAULT) || reset_active;
 
-  // --- Contactor-closing state machine with 3.0s + <20V weld-check guard ---
+  // 3. Contactor-closing state machine with 3.0s + <20V weld-check guard
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
       cmd_state = CMD_IDLE;
@@ -569,8 +583,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     switch (cmd_state) {
       case CMD_IDLE:
         closed_confirmed_ms = 0;
-        // Wait at least 3.0s AND until HV link voltage (<20V on 0x373 & 0x353) has fully bled down
-        // so we never interrupt the BMS's 2.55s staggered contactor weld check!
         if (elapsed >= 3000 && datalayer_battery->status.CAN_battery_still_alive > 0 &&
             HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200) {
           cmd_state = CMD_WAKE_EDGE;
@@ -616,15 +628,14 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  // Keep secondary VCU/MCU status frames active while HV bus is still >20V during the 2.55s turn-off weld check
   bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (HV_BATT_REAL_VOLT_HD > 200);
 
-  // UDS PID polling & DTC reading
+  // 4. UDS PID polling & DTC reading
   if (!reset_active) {
     transmit_uds_can(currentMillis);
   }
 
-  // 250 ms UDS reset state machines
+  // 5. 250 ms UDS reset state machines
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
@@ -652,248 +663,203 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  // ========================== 10 ms Car-TX ==========================
+  // ============================================================================
+  // 6. Staggered 10 ms Slice Scheduler (Max 6-7 frames per 10 ms tick!)
+  // ============================================================================
   if (currentMillis - previousMillis10 >= INTERVAL_10_MS) {
     previousMillis10 = currentMillis;
     counter_10ms = (counter_10ms + 1) & 0x0F;
+    slice_10ms = (slice_10ms + 1) % 100;  // 0..99 (1000 ms full cycle)
+    uint8_t slot10 = slice_10ms % 10;     // 0..9  (100 ms sub-cycle)
 
+    // --- A. Fast 10 ms Core Frames (4 frames) ---
     if (hv_bus_active) {
       TX_146.data = {0x00, 0x43, 0xAF, 0x24, 0x3A, 0xF2, 0xBC, 0x80};
       TX_186.data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x43, 0x80};
-      TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x44, 0xAD, 0x13, 0x81};
-      TX_1D8.data = {0x00, 0x00, 0x22, 0x01, 0x88, 0x04, 0x27, 0x10};
       TX_1F8.data = {0x00, 0x00, 0xA0, 0x14, 0x7F, 0xFC, 0x01, 0x00};
-      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x05, 0x39, 0x2C, 0x00};
     } else if (cmd_state == CMD_PRECHARGE_REQ && (CONTACTORS_STATE >= 1 || (currentMillis - state_entered_ms) >= 80)) {
       TX_146.data = {0x00, 0x00, 0x3B, 0xC0, 0x03, 0xBC, 0xBC, 0x80};
       TX_186.data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43, 0x80};
-      TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
-      TX_1D8.data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10};
       TX_1F8.data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00};
-      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
     } else {
       TX_146.data = {0x00, 0x00, 0x3B, 0xE0, 0x03, 0xBE, 0xBC, 0x80};
       TX_186.data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
-      TX_1D8.data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10};
       TX_1F8.data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00};
-      TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
     }
-
     apply_psa_checksum(TX_1F8, 0, counter_10ms, false);
     apply_psa_checksum(TX_17B, 7, counter_10ms, true);
+    apply_psa_checksum(TX_186, 0, counter_10ms, false);
     transmit_can_frame(&TX_1F8);
     transmit_can_frame(&TX_17B);
-
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_046, 0, counter_10ms, true);  // Verified B0 high nibble = cnt
-    apply_psa_checksum(TX_0ED, 2, counter_10ms, true);  // Verified B2 high nibble = cnt
-    apply_psa_checksum(TX_186, 0, counter_10ms, false);
-    apply_psa_checksum(TX_1B8, 0, counter_10ms, false);
-    apply_psa_checksum(TX_1D8, 0, counter_10ms, false);
-    apply_psa_checksum(TX_238, 0, counter_10ms, false);
-    apply_psa_checksum(TX_2C6, 0, counter_10ms, false);
-    transmit_can_frame(&TX_046);
-    transmit_can_frame(&TX_0ED);
-    transmit_can_frame(&TX_146);
     transmit_can_frame(&TX_186);
-    transmit_can_frame(&TX_1B8);
-    transmit_can_frame(&TX_1D8);
-    transmit_can_frame(&TX_238);
-    transmit_can_frame(&TX_2C6);
-#endif
-  }
+    transmit_can_frame(&TX_146);
 
-  // ========================== 20 ms Car-TX ==========================
-  if (currentMillis - previousMillis20 >= INTERVAL_20_MS) {
-    previousMillis20 = currentMillis;
-    counter_20ms = (counter_20ms + 1) & 0x0F;
-
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_12D, 0, counter_20ms, true);
-    transmit_can_frame(&TX_12D);
-    transmit_can_frame(&TX_2E2);
-#endif
-  }
-
-  // ========================== 30 ms Car-TX ==========================
-  if (currentMillis - previousMillis30 >= 30) {
-    previousMillis30 = currentMillis;
-    counter_30ms = (counter_30ms + 1) & 0x0F;
-
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    TX_421.data.u8[5] = hv_bus_active ? 0x3D : 0x3C;
-    apply_psa_checksum(TX_421, 0, counter_30ms, false);
-    transmit_can_frame(&TX_421);
-#endif
-  }
-
-  // ========================== 40 ms Car-TX ==========================
-  if (currentMillis - previousMillis40 >= 40) {
-    previousMillis40 = currentMillis;
-    counter_40ms = (counter_40ms + 1) & 0x0F;
-
-    if (cmd_state == CMD_IDLE) {
-      if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 200) {
-        TX_342.data = {0x00, 0x00, 0x81, 0x28, 0x00, 0x00, 0x00, 0x80};
+    // --- B. 40 ms Frame (0x342) on every 4th 10ms tick ---
+    if ((slice_10ms % 4) == 0) {
+      counter_40ms = (counter_40ms + 1) & 0x0F;
+      if (cmd_state == CMD_IDLE) {
+        if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 200) {
+          TX_342.data = {0x00, 0x00, 0x81, 0x28, 0x00, 0x00, 0x00, 0x80};
+        } else {
+          TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
+        }
+      } else if (cmd_state == CMD_WAKE_EDGE || cmd_state == CMD_PRECHARGE_REQ) {
+        TX_342.data = {0x00, 0x00, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
       } else {
-        TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
+        TX_342.data = {0x00, 0x64, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
       }
-    } else if (cmd_state == CMD_WAKE_EDGE || cmd_state == CMD_PRECHARGE_REQ) {
-      TX_342.data = {0x00, 0x00, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
-    } else {
-      TX_342.data = {0x00, 0x64, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
+      apply_psa_checksum(TX_342, 0, counter_40ms, false);
+      transmit_can_frame(&TX_342);
     }
 
-    apply_psa_checksum(TX_342, 0, counter_40ms, false);
-    transmit_can_frame(&TX_342);
-
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_428, 0, counter_40ms, false);
-    transmit_can_frame(&TX_428);
-#endif
-  }
-
-  // ========================== 50 ms Car-TX ==========================
-  if (currentMillis - previousMillis50 >= INTERVAL_50_MS) {
-    previousMillis50 = currentMillis;
-
-    if (cmd_state == CMD_IDLE) {
-      if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 250) {
-        TX_27A.data = {0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      } else {
-        TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      }
-    } else if (cmd_state == CMD_WAKE_EDGE) {
-      if ((currentMillis - state_entered_ms) < 75) {
-        TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
-      } else {
+    // --- C. 50 ms Frame (0x27A) on every 5th 10ms tick (offset by 2) ---
+    if ((slice_10ms % 5) == 2) {
+      if (cmd_state == CMD_IDLE) {
+        if (state_entered_ms > 0 && (currentMillis - state_entered_ms) < 250) {
+          TX_27A.data = {0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        } else {
+          TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        }
+      } else if (cmd_state == CMD_WAKE_EDGE) {
+        if ((currentMillis - state_entered_ms) < 75) {
+          TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+        } else {
+          TX_27A.data = {0x8E, 0x34, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+        }
+      } else if (cmd_state == CMD_PRECHARGE_REQ) {
         TX_27A.data = {0x8E, 0x34, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+      } else {
+        TX_27A.data = {0x4F, 0x58, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00};
       }
-    } else if (cmd_state == CMD_PRECHARGE_REQ) {
-      TX_27A.data = {0x8E, 0x34, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
-    } else {
-      TX_27A.data = {0x4F, 0x58, 0x00, 0x00, 0x24, 0x00, 0x00, 0x00};
-    }
-    transmit_can_frame(&TX_27A);
-  }
-
-  // ========================== 100 ms Car-TX ==========================
-  if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
-    previousMillis100 = currentMillis;
-    counter_100ms = (counter_100ms + 1) & 0x0F;
-
-    if (cmd_state == CMD_IDLE || cmd_state == CMD_WAKE_EDGE) {
-      TX_448.data.u8[1] = 0x00;
-    } else if (cmd_state == CMD_PRECHARGE_REQ) {
-      TX_448.data.u8[1] = 0x60;
-    } else {
-      TX_448.data.u8[1] = 0x20;
+      transmit_can_frame(&TX_27A);
     }
 
-    TX_398.data.u8[1] = hv_bus_active ? 0x1E : 0x00;
-    TX_422.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x10 : 0x00;
-    TX_4F1.data.u8[5] = hv_bus_active ? 0x20 : 0x00;
-    TX_526.data.u8[3] = hv_bus_active ? 0x06 : 0x00;
-    TX_586.data.u8[5] = hv_bus_active ? 0x80 : 0x00;
-    TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
+    // --- D. Staggered 100 ms / 500 ms / 1000 ms Frames (2 frames per 10ms slot) ---
+    switch (slot10) {
+      case 0:  // 100ms Slot 0: advance 100ms counter & send 0x448 + 0x382
+        counter_100ms = (counter_100ms + 1) & 0x0F;
+        if (cmd_state == CMD_IDLE || cmd_state == CMD_WAKE_EDGE) {
+          TX_448.data.u8[1] = 0x00;
+        } else if (cmd_state == CMD_PRECHARGE_REQ) {
+          TX_448.data.u8[1] = 0x60;
+        } else {
+          TX_448.data.u8[1] = 0x20;
+        }
+        apply_psa_checksum(TX_448, 0, counter_100ms, false);
+        transmit_can_frame(&TX_448);
+        transmit_can_frame(&TX_382);
+        break;
 
-    if (cmd_state == CMD_CLOSED_HOLD) {
-      TX_281.data = {0x00, 0x5B, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00};
-      TX_501.data = {0x00, 0x19, 0xE0, 0x4C, 0xFA, 0x00, 0x00, 0x41};
-      TX_541.data = {0x00, 0x39, 0x9C, 0x07, 0xD8, 0x9C, 0x40, 0x00};
-    } else if (cmd_state == CMD_PRECHARGE_REQ) {
-      TX_281.data = {0x00, 0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      TX_501.data = {0x00, 0x00, 0x10, 0x00, 0xFA, 0x00, 0x00, 0x41};
-      TX_541.data = {0x00, 0x00, 0x54, 0x00, 0x10, 0x9C, 0x40, 0x00};
-    } else {
-      TX_281.data = {0x00, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-      TX_501.data = {0x00, 0x00, 0x10, 0x00, 0xFA, 0x00, 0x00, 0x41};
-      TX_541.data = {0x00, 0x00, 0x54, 0x00, 0x10, 0x9C, 0x40, 0x00};
+      case 1:  // 100ms Slot 1: 0x398 + 0x3E2
+        TX_398.data.u8[1] = hv_bus_active ? 0x1E : 0x00;
+        TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
+        apply_psa_checksum(TX_398, 0, counter_100ms, false);
+        transmit_can_frame(&TX_398);
+        transmit_can_frame(&TX_3E2);
+        break;
+
+      case 2:  // 100ms Slot 2: 0x422 + 0x441
+        TX_422.data.u8[5] = (cmd_state == CMD_CLOSED_HOLD) ? 0x10 : 0x00;
+        apply_psa_checksum(TX_422, 0, counter_100ms, false);
+        apply_psa_checksum(TX_441, 0, counter_100ms, false);
+        transmit_can_frame(&TX_422);
+        transmit_can_frame(&TX_441);
+        break;
+
+      case 3:  // 100ms Slot 3: 0x458 + 0x482
+        apply_psa_checksum(TX_458, 0, counter_100ms, false);
+        transmit_can_frame(&TX_458);
+        transmit_can_frame(&TX_482);
+        break;
+
+      case 4:  // 100ms Slot 4: 0x4D1 + 0x4F1
+        TX_4F1.data.u8[5] = hv_bus_active ? 0x20 : 0x00;
+        apply_psa_checksum(TX_4D1, 0, counter_100ms, false);
+        apply_psa_checksum(TX_4F1, 0, counter_100ms, false);
+        transmit_can_frame(&TX_4D1);
+        transmit_can_frame(&TX_4F1);
+        break;
+
+      case 5:  // 100ms Slot 5: 0x526 + 0x541
+        TX_526.data.u8[3] = hv_bus_active ? 0x06 : 0x00;
+        if (cmd_state == CMD_CLOSED_HOLD) {
+          TX_541.data = {0x00, 0x39, 0x9C, 0x07, 0xD8, 0x9C, 0x40, 0x00};
+        } else {
+          TX_541.data = {0x00, 0x00, 0x54, 0x00, 0x10, 0x9C, 0x40, 0x00};
+        }
+        apply_psa_checksum(TX_541, 0, counter_100ms, false);
+        transmit_can_frame(&TX_526);
+        transmit_can_frame(&TX_541);
+        break;
+
+      case 6:  // 100ms Slot 6: 0x281 + 0x501
+        if (cmd_state == CMD_CLOSED_HOLD) {
+          TX_281.data = {0x00, 0x5B, 0x0E, 0x00, 0x00, 0x00, 0x00, 0x00};
+          TX_501.data = {0x00, 0x19, 0xE0, 0x4C, 0xFA, 0x00, 0x00, 0x41};
+        } else if (cmd_state == CMD_PRECHARGE_REQ) {
+          TX_281.data = {0x00, 0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          TX_501.data = {0x00, 0x00, 0x10, 0x00, 0xFA, 0x00, 0x00, 0x41};
+        } else {
+          TX_281.data = {0x00, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          TX_501.data = {0x00, 0x00, 0x10, 0x00, 0xFA, 0x00, 0x00, 0x41};
+        }
+        apply_psa_checksum(TX_281, 0, counter_100ms, false);
+        apply_psa_checksum(TX_501, 0, counter_100ms, false);
+        transmit_can_frame(&TX_281);
+        transmit_can_frame(&TX_501);
+        break;
+
+      case 7:  // 100ms Slot 7: 0x586 + 0x31E
+        TX_586.data.u8[5] = hv_bus_active ? 0x80 : 0x00;
+        apply_psa_checksum(TX_586, 0, counter_100ms, false);
+        apply_psa_checksum(TX_31E, 7, counter_100ms, true);
+        transmit_can_frame(&TX_586);
+        transmit_can_frame(&TX_31E);
+        break;
+
+      case 8:  // 100ms Slot 8: 0x31D + 0x0A6
+        apply_psa_checksum(TX_31D, 7, counter_100ms, true);
+        transmit_can_frame(&TX_31D);
+        transmit_can_frame(&TX_0A6);
+        break;
+
+      case 9:  // 500ms & 1000ms Slot (spread across the 10 sub-cycles of 1000ms)
+        if (slice_10ms == 9 || slice_10ms == 59) {  // Every 500 ms
+          counter_500ms = (counter_500ms + 1) & 0x0F;
+          apply_psa_checksum(TX_531, 0, counter_500ms, false);
+          transmit_can_frame(&TX_531);
+          transmit_can_frame(&TX_0AE);
+        } else if (slice_10ms == 19) {  // 1000 ms group 1
+          counter_1000ms = (counter_1000ms + 1) & 0x0F;
+          if (cmd_state == CMD_IDLE) {
+            TX_402.data.u8[4] = 0xE0;
+            TX_402.data.u8[6] = 0x00;
+          } else if (cmd_state == CMD_CLOSED_HOLD) {
+            TX_402.data.u8[4] = 0xE6;
+            TX_402.data.u8[6] = 0x22;
+          } else {
+            TX_402.data.u8[4] = 0xE6;
+            TX_402.data.u8[6] = 0x00;
+          }
+          transmit_can_frame(&TX_402);
+          transmit_can_frame(&TX_551);
+        } else if (slice_10ms == 39) {  // 1000 ms group 2
+          ticks_552 += 10;
+          TX_552.data.u8[0] = (ticks_552 >> 24) & 0xFF;
+          TX_552.data.u8[1] = (ticks_552 >> 16) & 0xFF;
+          TX_552.data.u8[2] = (ticks_552 >> 8) & 0xFF;
+          TX_552.data.u8[3] = ticks_552 & 0xFF;
+          transmit_can_frame(&TX_552);
+          transmit_can_frame(&TX_591);
+        } else if (slice_10ms == 79) {  // 1000 ms group 3
+          apply_psa_checksum(TX_5A6, 3, counter_1000ms, false);
+          transmit_can_frame(&TX_5A6);
+          transmit_can_frame(&TX_5C6);
+        } else if (slice_10ms == 99) {  // 1000 ms group 4
+          transmit_can_frame(&TX_786);
+        }
+        break;
     }
-
-    // Core VCU + OBC + BSI 100ms messages
-    apply_psa_checksum(TX_398, 0, counter_100ms, false);
-    apply_psa_checksum(TX_422, 0, counter_100ms, false);
-    apply_psa_checksum(TX_441, 0, counter_100ms, false);
-    apply_psa_checksum(TX_448, 0, counter_100ms, false);
-    apply_psa_checksum(TX_458, 0, counter_100ms, false);
-    apply_psa_checksum(TX_4D1, 0, counter_100ms, false);
-    apply_psa_checksum(TX_4F1, 0, counter_100ms, false);
-    apply_psa_checksum(TX_541, 0, counter_100ms, false);
-
-    transmit_can_frame(&TX_382);
-    transmit_can_frame(&TX_398);
-    transmit_can_frame(&TX_3E2);
-    transmit_can_frame(&TX_422);
-    transmit_can_frame(&TX_441);
-    transmit_can_frame(&TX_448);
-    transmit_can_frame(&TX_458);
-    transmit_can_frame(&TX_482);
-    transmit_can_frame(&TX_4D1);
-    transmit_can_frame(&TX_4F1);
-    transmit_can_frame(&TX_526);
-    transmit_can_frame(&TX_541);
-
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_281, 0, counter_100ms, false);
-    apply_psa_checksum(TX_31D, 7, counter_100ms, true);
-    apply_psa_checksum(TX_31E, 7, counter_100ms, true);
-    apply_psa_checksum(TX_501, 0, counter_100ms, false);
-    apply_psa_checksum(TX_586, 0, counter_100ms, false);
-    transmit_can_frame(&TX_0A6);
-    transmit_can_frame(&TX_281);
-    transmit_can_frame(&TX_31D);
-    transmit_can_frame(&TX_31E);
-    transmit_can_frame(&TX_501);
-    transmit_can_frame(&TX_586);
-#endif
-  }
-
-  // ========================== 500 ms Car-TX ==========================
-  if (currentMillis - previousMillis500 >= INTERVAL_500_MS) {
-    previousMillis500 = currentMillis;
-    counter_500ms = (counter_500ms + 1) & 0x0F;
-    apply_psa_checksum(TX_531, 0, counter_500ms, false);
-    transmit_can_frame(&TX_531);
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    transmit_can_frame(&TX_0AE);
-#endif
-  }
-
-  // ========================== 1000 ms Car-TX ==========================
-  if (currentMillis - previousMillis1000 >= INTERVAL_1_S) {
-    previousMillis1000 = currentMillis;
-    counter_1000ms = (counter_1000ms + 1) & 0x0F;
-
-    ticks_552 += 10;
-    TX_552.data.u8[0] = (ticks_552 >> 24) & 0xFF;
-    TX_552.data.u8[1] = (ticks_552 >> 16) & 0xFF;
-    TX_552.data.u8[2] = (ticks_552 >> 8) & 0xFF;
-    TX_552.data.u8[3] = ticks_552 & 0xFF;
-
-    if (cmd_state == CMD_IDLE) {
-      TX_402.data.u8[4] = 0xE0;
-      TX_402.data.u8[6] = 0x00;
-    } else if (cmd_state == CMD_CLOSED_HOLD) {
-      TX_402.data.u8[4] = 0xE6;
-      TX_402.data.u8[6] = 0x22;
-    } else {
-      TX_402.data.u8[4] = 0xE6;
-      TX_402.data.u8[6] = 0x00;
-    }
-
-    transmit_can_frame(&TX_402);
-    transmit_can_frame(&TX_551);
-    transmit_can_frame(&TX_552);
-
-#ifdef SIMULATE_FULL_CAR_ECMPV2
-    apply_psa_checksum(TX_5A6, 3, counter_1000ms, false);
-    transmit_can_frame(&TX_591);
-    transmit_can_frame(&TX_5A6);
-    transmit_can_frame(&TX_5C6);
-    transmit_can_frame(&TX_786);
-#endif
   }
 }
 
