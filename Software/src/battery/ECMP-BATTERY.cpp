@@ -298,7 +298,7 @@ String EcmpBattery::get_uds_info_html() {
   H4_BOOL("Alert Cell Undervoltage", ALERT_CELL_UNDERVOLTAGE);
   H4_BOOL("Alert Cell Poor Consistency", ALERT_CELL_POOR_CONSIST);
 
-  content << "<h4>Click 'Perform contactor reset' to run Full Reset + Erase DTCs + UDS ECU Reboot (11 01):</h4>";
+  content << "<h4>Click 'Perform contactor reset' (pauses Car-TX -> DD35+DD0B+DFFC -> 14FF -> 1003+1101):</h4>";
 
 #undef H4_COND
 #undef H4_BOOL
@@ -517,7 +517,7 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
     }
 
-    case 0x694:  // Full chained UDS reset: 1003 -> DD35 -> DD0B -> DFFC -> 1001 -> 14FFFFFF -> 1101
+    case 0x694:  // Chained UDS reset (with Car-TX paused!): 1003 -> DD35 -> DD0B -> DFFC -> 1001 -> 14FF -> 1003 -> 1101
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (UserRequestContactorReset) {
         uint8_t sid = rx_frame.data.u8[1];
@@ -559,8 +559,10 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           ContactorResetStatemachine = 14;
         } else if (ContactorResetStatemachine == 15 && (sid == 0x54 || is_nrc)) {
           log_reset_step("14FF", rx_frame);
-          ContactorResetStatemachine = 16;  // Send UDS Hard Reset (11 01) to clear Level 3 latch cleanly!
-        } else if (ContactorResetStatemachine == 17 && (sid == 0x51 || is_nrc)) {
+          ContactorResetStatemachine = 16;  // Re-enter Extended Session (10 03) for 11 01 Hard Reset!
+        } else if (ContactorResetStatemachine == 17 && (sid == 0x50 || is_nrc)) {
+          ContactorResetStatemachine = 18;  // Send 11 01 Hard Reset
+        } else if (ContactorResetStatemachine == 19 && (sid == 0x51 || is_nrc)) {
           log_reset_step("1101", rx_frame);
           jdd_dtc_count = 0;
           UserRequestContactorReset = false;
@@ -638,8 +640,8 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     first_rx_ms = 0;
     if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
       previousMillis100 = currentMillis;
-      TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
-      transmit_can_frame(&TX_27A);
+      transmit_can_frame(&TX_786);
+      transmit_can_frame(&TX_591);
     }
     return;
   }
@@ -729,14 +731,19 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     transmit_uds_can(currentMillis);
   }
 
-  // 250 ms UDS reset state machines: 1003 -> DD35 -> DD0B -> DFFC -> 1001 -> 14FFFFFF -> 1101
+  // 250 ms UDS reset state machines (pauses Car-TX for clean bench-idle preconditions!)
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
       if (ContactorResetStatemachine == 0) {
-        reset_log = "";
-        transmit_can_frame(&ECMP_DIAG_START);
-        ContactorResetStatemachine = 1;
+        if (timeSpentContactorReset == 0) {
+          reset_log = "";
+        }
+        // Wait 1.0s (4 ticks) with Car-TX paused so BMS drops into clean bench-idle state (no NRC 0x22!)
+        if (timeSpentContactorReset >= 4) {
+          transmit_can_frame(&ECMP_DIAG_START);
+          ContactorResetStatemachine = 1;
+        }
       } else if (ContactorResetStatemachine == 2) {
         transmit_can_frame(&ECMP_CONTACTOR_RESET_START);
         ContactorResetStatemachine = 3;
@@ -759,10 +766,12 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         transmit_can_frame(&ECMP_CLEAR_DTCS);
         ContactorResetStatemachine = 15;
       } else if (ContactorResetStatemachine == 16) {
-        transmit_can_frame(&ECMP_ECU_RESET);  // Clean UDS hardReset (11 01) without 12V brown-out!
+        transmit_can_frame(&ECMP_DIAG_START);  // Re-enter Extended Session (10 03) for 11 01!
         ContactorResetStatemachine = 17;
-      } else if (ContactorResetStatemachine == 17) {
-        // BMS may reboot immediately after 11 01 without waiting
+      } else if (ContactorResetStatemachine == 18) {
+        transmit_can_frame(&ECMP_ECU_RESET);  // UDS Hard Reset (11 01) inside 10 03!
+        ContactorResetStatemachine = 19;
+      } else if (ContactorResetStatemachine == 19) {
         reset_log += "1101:SENT ";
         jdd_dtc_count = 0;
         UserRequestContactorReset = false;
@@ -791,6 +800,11 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         else { UserRequestIsolationReset = false; IsolationResetStatemachine = COMPLETED_STATE; timeSpentIsolationReset = COMPLETED_STATE; countIsolationReset = 0; }
       }
     }
+  }
+
+  // Pause powertrain Car-TX frames during reset sweeps so DD35/DFFC/14FF pass bench-idle preconditions!
+  if (reset_active) {
+    return;
   }
 
   // Proven 5 ms Micro-Slice Scheduler
@@ -839,9 +853,9 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       transmit_can_frame(&TX_17B);
 
-      if ((slice_5ms % 10) == 5) {
+      if ((slice_5ms % 10) == 5) {  // Clean 4E 10 -> 8E 14 -> 8E 34 -> 4F 58 edge!
         if (cmd_state == CMD_IDLE) {
-          TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+          TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
         } else if (cmd_state == CMD_WAKE_EDGE) {
           if ((currentMillis - state_entered_ms) < 75) {
             TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
