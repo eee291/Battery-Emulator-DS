@@ -80,7 +80,7 @@ void EcmpBattery::update_values() {
     }
   }
 
-  // Prefer direct 0x5A3 min/max cell voltages once valid (>3000 mV); otherwise use any valid 0x334 cells received!
+  // Prefer direct 0x5A3 min/max cell voltages once valid (>3000 mV); otherwise use any valid 0x334 cells received
   if (CELL_MIN_MV_5A3 > 3000 && CELL_MAX_MV_5A3 >= CELL_MIN_MV_5A3 && CELL_MAX_MV_5A3 <= 4500) {
     datalayer_battery->status.cell_min_voltage_mV = CELL_MIN_MV_5A3;
     datalayer_battery->status.cell_max_voltage_mV = CELL_MAX_MV_5A3;
@@ -126,7 +126,7 @@ void EcmpBattery::update_values() {
   datalayer_battery->status.max_charge_power_W = max_chg_W;
   datalayer_battery->status.max_discharge_power_W = max_disch_W;
 
-  // Temperatures from 0x3F4 (capped by 0x583 sensor count so unused 0x28=0C channels are ignored)
+  // Temperatures from 0x3F4 (capped by 0x583 sensor count)
   uint8_t num_temps = NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY;
   if (num_temps == 0 || num_temps > 56) {
     num_temps = 56;
@@ -136,6 +136,10 @@ void EcmpBattery::update_values() {
   bool found_temp = false;
   for (uint8_t i = 0; i < num_temps; i++) {
     if (celltemp_valid[i]) {
+      // Ignore lingering 25C (0x41) power-on default if 0x583 confirms pack minimum temp is < 18C
+      if (celltemps[i] == 25 && TEMPERATURE_MINIMUM_C < 18) {
+        continue;
+      }
       found_temp = true;
       if (celltemps[i] < min_t) min_t = celltemps[i];
       if (celltemps[i] > max_t) max_t = celltemps[i];
@@ -296,7 +300,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           uint16_t idx = mux * 4 + k;
           if (idx < NUMBER_OF_CELL_MEASUREMENTS_IN_BATTERY && idx < 108) {
             uint16_t mv = static_cast<uint16_t>((val56 >> (42 - 14 * k)) & 0x3FFF);
-            // Strictly reject 3000 mV (0x0BB8) wakeup/unused sentinel and 0x3FFE invalid marker
             if (mv > 3000 && mv <= 4500) {
               cellvoltages[idx] = mv;
             }
@@ -313,9 +316,11 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
         for (uint8_t k = 0; k < 7; k++) {
           uint8_t idx = mux * 7 + k;
           uint8_t raw = rx_frame.data.u8[1 + k];
-          // Ignore 0x28 (0C unused channel sentinel) and 0x41 (25C power-on init sentinel before first real scan)
-          // unless already validated or consistent with 0x583
+          // Ignore 0x28 (0C unused channel) and 0x41 (25C boot init default when 0x583 confirms cold pack)
           if (idx < NUMBER_OF_TEMPERATURE_SENSORS_IN_BATTERY && idx < 56 && raw < 0xFA && raw != 0x28) {
+            if (raw == 0x41 && TEMPERATURE_MINIMUM_C < 18) {
+              continue;
+            }
             celltemps[idx] = static_cast<int8_t>(static_cast<int16_t>(raw) - 40);
             celltemp_valid[idx] = true;
           }
@@ -354,9 +359,15 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     case 0x3B4:  // 100ms: Remaining energy (*10 Wh) & Max energy (*100 Wh)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (rx_frame.DLC == 8) {
-        HV_BATT_SOE_HD = ((rx_frame.data.u8[4] & 0x03) << 12) | (rx_frame.data.u8[5] << 4) |
-                         ((rx_frame.data.u8[6] & 0xF0) >> 4);
-        HV_BATT_SOE_MAX = ((rx_frame.data.u8[6] & 0x07) << 8) | rx_frame.data.u8[7];
+        uint16_t soe_hd = ((rx_frame.data.u8[4] & 0x03) << 12) | (rx_frame.data.u8[5] << 4) |
+                          ((rx_frame.data.u8[6] & 0xF0) >> 4);
+        uint16_t soe_max = ((rx_frame.data.u8[6] & 0x07) << 8) | rx_frame.data.u8[7];
+        if (soe_hd > 0 && soe_hd < 0x3FF0) {
+          HV_BATT_SOE_HD = soe_hd;
+        }
+        if (soe_max > 100 && soe_max <= 2000) {
+          HV_BATT_SOE_MAX = soe_max;
+        }
       }
       break;
 
@@ -547,18 +558,22 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static uint8_t slice_5ms = 0;
   static unsigned long first_rx_ms = 0;
 
-  // 1. Wait until the battery is seen on RX
+  // 1. If BMS hasn't been seen yet (or went to CAN sleep), send a single gentle wakeup ping every 100ms
   if (datalayer_battery->status.CAN_battery_still_alive == 0) {
     first_rx_ms = 0;
+    if (currentMillis - previousMillis100 >= INTERVAL_100_MS) {
+      previousMillis100 = currentMillis;
+      TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+      transmit_can_frame(&TX_27A);
+    }
     return;
   }
 
-  // 2. Listen 100% passively for the first 2.0 seconds after BMS wakeup so all 26 cell muxes
-  //    and real temperature scans arrive without any TX collisions!
+  // 2. Listen passively for 600ms after first RX so the initial 26-frame 0x334 cell scan completes cleanly
   if (first_rx_ms == 0) {
     first_rx_ms = currentMillis;
   }
-  if (currentMillis - first_rx_ms < 2000) {
+  if (currentMillis - first_rx_ms < 600) {
     return;
   }
 
@@ -709,10 +724,10 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       transmit_can_frame(&TX_17B);
 
-      // Every 50ms on odd tick (slice_5ms % 10 == 5): send 0x27A (1 frame)
+      // Every 50ms on odd tick (slice_5ms % 10 == 5): send 0x27A (Keep Byte 4 = 0x20 AWAKE even in IDLE!)
       if ((slice_5ms % 10) == 5) {
         if (cmd_state == CMD_IDLE) {
-          TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
         } else if (cmd_state == CMD_WAKE_EDGE) {
           if ((currentMillis - state_entered_ms) < 75) {
             TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
@@ -794,8 +809,8 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
             counter_500ms = (counter_500ms + 1) & 0x0F;
             apply_psa_checksum(TX_531, 0, counter_500ms, false);
             transmit_can_frame(&TX_531);
-          } else if (slice_5ms == 59) {  // 1000 ms
-            TX_402.data.u8[4] = (cmd_state == CMD_IDLE) ? 0xE0 : 0xE6;
+          } else if (slice_5ms == 59) {  // 1000 ms (Keep B4 = 0xE6 AWAKE even in IDLE!)
+            TX_402.data.u8[4] = 0xE6;
             TX_402.data.u8[6] = (cmd_state == CMD_CLOSED_HOLD) ? 0x22 : 0x00;
             transmit_can_frame(&TX_402);
             transmit_can_frame(&TX_551);
