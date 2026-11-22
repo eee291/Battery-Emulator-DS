@@ -10,6 +10,13 @@ static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
 static uint8_t jdd_dtc_count = 0;
 static String reset_log = "Not run yet";
 
+// Verified eCMP v2 Real SOH signals (broadcast 0x5B5 lo12 * 0.03% + UDS 0xDF49/0xDF44)
+static constexpr uint16_t PID_SOH_PACK = 0xDF49;
+static constexpr uint16_t PID_SOH_MIN_CELL = 0xDF44;
+static uint16_t soh_5b5_pptt = 0;      // 0..10000 (0.01% units)
+static uint16_t pid_soh_pack = 0;      // 0..1000  (0.1% units from 0xDF49)
+static uint16_t pid_soh_min_cell = 0;  // 0..1000  (0.1% units from 0xDF44)
+
 // Additional eCMP v2 UDS reset & JDD frames
 static constexpr CAN_frame ECMP_BREAKER_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDD, 0x0B}};
 static constexpr CAN_frame ECMP_UV_RESET_START = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x01, 0xDF, 0xFC}};
@@ -59,8 +66,11 @@ void EcmpBattery::update_values() {
     datalayer_battery->status.real_soc = HV_BATT_SOC * 10;
   }
 
-  if (HV_BATT_SOH > 0 && HV_BATT_SOH <= 1000) {
-    datalayer_battery->status.soh_pptt = HV_BATT_SOH * 10;
+  // Real SOH: prefer verified UDS 0xDF49 (0.1%), fallback to broadcast 0x5B5 second 12 bits (* 0.03%)
+  if (pid_soh_pack > 0 && pid_soh_pack <= 1000) {
+    datalayer_battery->status.soh_pptt = pid_soh_pack * 10;
+  } else if (soh_5b5_pptt > 0 && soh_5b5_pptt <= 10000) {
+    datalayer_battery->status.soh_pptt = soh_5b5_pptt;
   }
 
   if (HV_BATT_SOE_MAX > 100 && HV_BATT_SOE_MAX <= 2000) {
@@ -268,6 +278,10 @@ String EcmpBattery::get_uds_info_html() {
   content << "</h4>";
 
   H4_BOOL("Crash Memorized (0x4F4)", HV_BATT_CRASH_MEMORIZED);
+  content << "<h4>Real SOH — 0x5B5: " << String(soh_5b5_pptt / 100.0f, 2)
+          << "% | UDS Pack (0xDF49): " << (pid_soh_pack ? String(pid_soh_pack / 10.0f, 1) + "%" : "N/A")
+          << " | Min Cell (0xDF44): " << (pid_soh_min_cell ? String(pid_soh_min_cell / 10.0f, 1) + "%" : "N/A")
+          << "</h4>";
   content << "<h4>HV Link Voltage (0x373 / 0x353): " << String(HV_BATT_REAL_VOLT_HD / 10.0f, 1)
           << " V / " << String(HV_BATT_COP_VOLTAGE / 10.0f, 1) << " V</h4>";
   content << "<h4>BMS Current (0x373): " << String(HV_BATT_REAL_CURR_HD / 10.0f, 1) << " A</h4>";
@@ -490,10 +504,14 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       }
       break;
 
-    case 0x5B5:
+    case 0x5B5:  // Two 12-bit signals (invalid=0xFFE): hi12=SOH_R (0x3E8=100%), lo12=Real SOH_C (*0.03% = *3 pptt)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
-      if (rx_frame.DLC >= 2) {
-        HV_BATT_SOH = (rx_frame.data.u8[0] << 4) | (rx_frame.data.u8[1] >> 4);
+      if (rx_frame.DLC >= 3) {
+        uint16_t raw_soh_c = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[2];
+        if (raw_soh_c > 0 && raw_soh_c < 0xFF0) {
+          uint32_t pptt = static_cast<uint32_t>(raw_soh_c) * 3;
+          soh_5b5_pptt = (pptt > 10000) ? 10000 : static_cast<uint16_t>(pptt);
+        }
       }
       break;
 
@@ -567,7 +585,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           closed_confirmed_ms = 0;
         }
       } else if (UserRequestBmsReset) {
-        // Built-in "BMS Reset" button: 10 03 -> 11 03 (UDS Soft Reboot)
         uint8_t sid = rx_frame.data.u8[1];
         if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
           break;
@@ -588,7 +605,6 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           closed_confirmed_ms = 0;
         }
       } else if (UserRequestCollisionReset) {
-        // Pure Crash Reset (10 03 -> DF 60 -> 10 01)
         uint8_t sid = rx_frame.data.u8[1];
         uint8_t sub = rx_frame.data.u8[2];
         if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
@@ -655,6 +671,12 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
     case PID_HVIL_STATE: pid_hvil_state = value; break;
     case PID_BMS_STATE: pid_bms_state = value; break;
     case PID_DATE_OF_MANUFACTURE: pid_date_of_manufacture = value; break;
+    case PID_SOH_PACK:
+      if (value > 0 && value <= 1000) pid_soh_pack = value;
+      break;
+    case PID_SOH_MIN_CELL:
+      if (value > 0 && value <= 1000) pid_soh_min_cell = value;
+      break;
     default:
       break;
   }
@@ -815,7 +837,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         state_entered_ms = 0;
       }
     } else if (UserRequestBmsReset) {
-      // Built-in "BMS Reset" button: 1.0s quiet -> 10 03 -> 11 03 (UDS Soft Reboot)
       if (BmsResetStatemachine == 0) {
         if (timeSpentBmsReset == 0) {
           reset_log = "BMSRST: ";
@@ -845,7 +866,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         state_entered_ms = 0;
       }
     } else if (UserRequestCollisionReset) {
-      // Pure Crash Reset (1.0s quiet -> 10 03 -> DF 60 -> 10 01)
       if (CollisionResetStatemachine == 0) {
         if (timeSpentCollisionReset == 0) {
           reset_log = "CRASH: ";
@@ -1140,6 +1160,8 @@ void EcmpBattery::setup(void) {
       PID_HVIL_STATE,
       PID_BMS_STATE,
       PID_DATE_OF_MANUFACTURE,
+      PID_SOH_PACK,
+      PID_SOH_MIN_CELL,
   };
   set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
 }
