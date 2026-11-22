@@ -2,7 +2,7 @@
 #define STELLANTIS_ECMP_BATTERY_H
 #include "UdsCanBattery.h"
 
-// Rewritten for Stellantis eCMP v2 (54 kWh 102S: Fiat 600e, 2025 e-208, Avenger, Mokka-e, STLA/TBMU)
+// Rewritten for Stellantis eCMP v2 (54 kWh 102S: Fiat 600e, 2025 e-208, e-2008, Avenger, Mokka-e, STLA/TBMU)
 #define SIMULATE_FULL_CAR_ECMPV2
 
 class EcmpBattery : public UdsCanBattery {
@@ -32,6 +32,9 @@ class EcmpBattery : public UdsCanBattery {
 
   bool supports_contactor_reset() { return true; }
   void reset_contactor() { UserRequestContactorReset = true; }
+
+  bool supports_reset_BMS() { return true; }
+  void reset_BMS() { UserRequestBmsReset = true; }
 
   String get_uds_info_html() override;
   const char* get_dtc_json_filename() override { return "stellantis_ecmp_dtc.json"; }
@@ -175,7 +178,7 @@ class EcmpBattery : public UdsCanBattery {
   int8_t celltemps[56] = {0};
   bool celltemp_valid[56] = {false};
 
-  uint16_t HV_BATT_SOC = 1022;  // 0..1000 valid; 1022=boot/invalid
+  uint16_t HV_BATT_SOC = 1022;
   uint16_t HV_BATT_SOH = 1000;
   uint16_t HV_BATT_REAL_VOLT_HD = 0;
   int16_t HV_BATT_REAL_CURR_HD = 0;
@@ -226,13 +229,16 @@ class EcmpBattery : public UdsCanBattery {
   uint8_t ContactorResetStatemachine = 0;
   uint8_t CollisionResetStatemachine = 0;
   uint8_t IsolationResetStatemachine = 0;
+  uint8_t BmsResetStatemachine = 0;
   uint8_t timeSpentContactorReset = 0;
   uint8_t timeSpentCollisionReset = 0;
   uint8_t timeSpentIsolationReset = 0;
+  uint8_t timeSpentBmsReset = 0;
   uint8_t countIsolationReset = 0;
   bool UserRequestContactorReset = false;
   bool UserRequestCollisionReset = false;
   bool UserRequestIsolationReset = false;
+  bool UserRequestBmsReset = false;
 
   uint32_t pid_insulation_res_neg = NOT_SAMPLED_YET;
   uint32_t pid_insulation_res_pos = NOT_SAMPLED_YET;

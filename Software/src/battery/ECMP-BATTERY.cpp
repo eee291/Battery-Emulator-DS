@@ -16,6 +16,7 @@ static constexpr CAN_frame ECMP_UV_RESET_START = {.FD = false, .ext_ID = false, 
 static constexpr CAN_frame ECMP_UV_RESET_PROGRESS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x31, 0x03, 0xDF, 0xFC}};
 static constexpr CAN_frame ECMP_CLEAR_DTCS = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x6B4, .data = {0x04, 0x14, 0xFF, 0xFF, 0xFF}};
 static constexpr CAN_frame ECMP_DIAG_STOP = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x10, 0x01}};
+static constexpr CAN_frame ECMP_ECU_RESET_SOFT = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x6B4, .data = {0x02, 0x11, 0x03}};
 static constexpr CAN_frame TX_55F = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x55F, .data = {0x82}};
 
 static void log_reset_step(const char* label, const CAN_frame& rx) {
@@ -297,7 +298,7 @@ String EcmpBattery::get_uds_info_html() {
   H4_BOOL("Alert Cell Undervoltage", ALERT_CELL_UNDERVOLTAGE);
   H4_BOOL("Alert Cell Poor Consistency", ALERT_CELL_POOR_CONSIST);
 
-  content << "<h4>Click 'Perform contactor reset' (DD35 + DD0B + DFFC -> 1001 -> Erase DTCs):</h4>";
+  content << "<h4>Press Open Contactors before running diagnostic reset commands below:</h4>";
 
 #undef H4_COND
 #undef H4_BOOL
@@ -305,7 +306,7 @@ String EcmpBattery::get_uds_info_html() {
 }
 
 void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
-  if (!(UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset)) {
+  if (!(UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset || UserRequestBmsReset)) {
     if (handle_incoming_uds_can_frame(rx_frame)) {
       return;
     }
@@ -516,13 +517,12 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       break;
     }
 
-    case 0x694:  // Clean reset without ECUReset (lets BMS commit 14FF:54 cleanly to EEPROM!)
+    case 0x694:
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (UserRequestContactorReset) {
         uint8_t sid = rx_frame.data.u8[1];
         uint8_t sub = rx_frame.data.u8[2];
-        bool is_busy = (sid == 0x7F && rx_frame.data.u8[3] == 0x78);
-        if (is_busy) {
+        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
           break;
         }
         bool is_nrc = (sid == 0x7F);
@@ -562,26 +562,61 @@ void EcmpBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
           UserRequestContactorReset = false;
           ContactorResetStatemachine = COMPLETED_STATE;
           timeSpentContactorReset = COMPLETED_STATE;
-          // Force a fresh 3.0s clean CMD_IDLE window after reset so Car-TX stabilizes before closing!
+          cmd_state = CMD_IDLE;
+          state_entered_ms = 0;
+          closed_confirmed_ms = 0;
+        }
+      } else if (UserRequestBmsReset) {
+        // Built-in "BMS Reset" button: 10 03 -> 11 03 (UDS Soft Reboot)
+        uint8_t sid = rx_frame.data.u8[1];
+        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
+          break;
+        }
+        bool is_nrc = (sid == 0x7F);
+
+        if (BmsResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1003", rx_frame);
+          BmsResetStatemachine = 2;
+        } else if (BmsResetStatemachine == 3 && (sid == 0x51 || is_nrc)) {
+          log_reset_step("1103", rx_frame);
+          jdd_dtc_count = 0;
+          UserRequestBmsReset = false;
+          BmsResetStatemachine = COMPLETED_STATE;
+          timeSpentBmsReset = COMPLETED_STATE;
           cmd_state = CMD_IDLE;
           state_entered_ms = 0;
           closed_confirmed_ms = 0;
         }
       } else if (UserRequestCollisionReset) {
-        if (rx_frame.data.u8[0] == 0x06 && rx_frame.data.u8[1] == 0x50 && rx_frame.data.u8[2] == 0x03) {
-          CollisionResetStatemachine = 2;
+        // Pure Crash Reset (10 03 -> DF 60 -> 10 01)
+        uint8_t sid = rx_frame.data.u8[1];
+        uint8_t sub = rx_frame.data.u8[2];
+        if (sid == 0x7F && rx_frame.data.u8[3] == 0x78) {
+          break;
         }
-        if (rx_frame.data.u8[0] == 0x05 && rx_frame.data.u8[1] == 0x71 && rx_frame.data.u8[2] == 0x01) {
-          CollisionResetStatemachine = 4;
-        }
-        if (rx_frame.data.u8[0] == 0x05 && rx_frame.data.u8[1] == 0x71 && rx_frame.data.u8[2] == 0x03) {
-          if (rx_frame.data.u8[5] == 0x01) {
+        bool is_nrc = (sid == 0x7F);
+
+        if (CollisionResetStatemachine == 1 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1003", rx_frame);
+          CollisionResetStatemachine = (sid == 0x50) ? 2 : 6;
+        } else if (CollisionResetStatemachine == 3 && (sid == 0x71 || is_nrc)) {
+          if (is_nrc) log_reset_step("DF60", rx_frame);
+          CollisionResetStatemachine = (sid == 0x71) ? 4 : 6;
+        } else if (CollisionResetStatemachine == 5 && (sid == 0x71 || is_nrc)) {
+          if (sid == 0x71 && sub == 0x03 && rx_frame.data.u8[5] == 0x01) {
             CollisionResetStatemachine = 4;
-          } else if (rx_frame.data.u8[5] == 0x02) {
-            CollisionResetStatemachine = COMPLETED_STATE;
-            UserRequestCollisionReset = false;
-            timeSpentCollisionReset = COMPLETED_STATE;
+          } else {
+            log_reset_step("DF60", rx_frame);
+            CollisionResetStatemachine = 6;
           }
+        } else if (CollisionResetStatemachine == 7 && (sid == 0x50 || is_nrc)) {
+          log_reset_step("1001", rx_frame);
+          UserRequestCollisionReset = false;
+          CollisionResetStatemachine = COMPLETED_STATE;
+          timeSpentCollisionReset = COMPLETED_STATE;
+          cmd_state = CMD_IDLE;
+          state_entered_ms = 0;
+          closed_confirmed_ms = 0;
         }
       } else if (UserRequestIsolationReset) {
         if (rx_frame.data.u8[0] == 0x06 && rx_frame.data.u8[1] == 0x50 && rx_frame.data.u8[2] == 0x03) {
@@ -662,7 +697,8 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     auto_weld_reset_done = true;
   }
 
-  bool reset_active = UserRequestContactorReset || UserRequestCollisionReset || UserRequestIsolationReset;
+  bool reset_active = UserRequestContactorReset || UserRequestCollisionReset ||
+                      UserRequestIsolationReset || UserRequestBmsReset;
   bool want_open = (datalayer.system.status.system_status == FAULT) || reset_active;
 
   if (want_open) {
@@ -736,13 +772,13 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     transmit_uds_can(currentMillis);
   }
 
-  // 250 ms UDS reset state machines (pauses Car-TX -> DD35 -> DD0B -> DFFC -> 1001 -> 14FF:54)
+  // 250 ms UDS reset state machines (Car-TX paused while running!)
   if (currentMillis - previousMillis250 >= INTERVAL_250_MS) {
     previousMillis250 = currentMillis;
     if (UserRequestContactorReset) {
       if (ContactorResetStatemachine == 0) {
         if (timeSpentContactorReset == 0) {
-          reset_log = "";
+          reset_log = "CONT: ";
         }
         if (timeSpentContactorReset >= 4) {
           transmit_can_frame(&ECMP_DIAG_START);
@@ -778,12 +814,63 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         cmd_state = CMD_IDLE;
         state_entered_ms = 0;
       }
+    } else if (UserRequestBmsReset) {
+      // Built-in "BMS Reset" button: 1.0s quiet -> 10 03 -> 11 03 (UDS Soft Reboot)
+      if (BmsResetStatemachine == 0) {
+        if (timeSpentBmsReset == 0) {
+          reset_log = "BMSRST: ";
+        }
+        if (timeSpentBmsReset >= 4) {
+          transmit_can_frame(&ECMP_DIAG_START);
+          BmsResetStatemachine = 1;
+        }
+      } else if (BmsResetStatemachine == 2) {
+        transmit_can_frame(&ECMP_ECU_RESET_SOFT);
+        BmsResetStatemachine = 3;
+      } else if (BmsResetStatemachine == 3) {
+        reset_log += "1103:SENT ";
+        jdd_dtc_count = 0;
+        UserRequestBmsReset = false;
+        BmsResetStatemachine = COMPLETED_STATE;
+        timeSpentBmsReset = COMPLETED_STATE;
+        cmd_state = CMD_IDLE;
+        state_entered_ms = 0;
+      }
+      if (++timeSpentBmsReset > 40) {
+        reset_log += "TIMEOUT";
+        UserRequestBmsReset = false;
+        BmsResetStatemachine = COMPLETED_STATE;
+        timeSpentBmsReset = COMPLETED_STATE;
+        cmd_state = CMD_IDLE;
+        state_entered_ms = 0;
+      }
     } else if (UserRequestCollisionReset) {
-      if (CollisionResetStatemachine == 0) { transmit_can_frame(&ECMP_DIAG_START); CollisionResetStatemachine = 1; }
-      if (CollisionResetStatemachine == 2) { transmit_can_frame(&ECMP_COLLISION_RESET_START); CollisionResetStatemachine = 3; }
-      if (CollisionResetStatemachine == 4) { transmit_can_frame(&ECMP_COLLISION_RESET_PROGRESS); CollisionResetStatemachine = 5; }
-      if (++timeSpentCollisionReset > 40) {
-        UserRequestCollisionReset = false; CollisionResetStatemachine = COMPLETED_STATE; timeSpentCollisionReset = COMPLETED_STATE;
+      // Pure Crash Reset (1.0s quiet -> 10 03 -> DF 60 -> 10 01)
+      if (CollisionResetStatemachine == 0) {
+        if (timeSpentCollisionReset == 0) {
+          reset_log = "CRASH: ";
+        }
+        if (timeSpentCollisionReset >= 4) {
+          transmit_can_frame(&ECMP_DIAG_START);
+          CollisionResetStatemachine = 1;
+        }
+      } else if (CollisionResetStatemachine == 2) {
+        transmit_can_frame(&ECMP_COLLISION_RESET_START);
+        CollisionResetStatemachine = 3;
+      } else if (CollisionResetStatemachine == 4) {
+        transmit_can_frame(&ECMP_COLLISION_RESET_PROGRESS);
+        CollisionResetStatemachine = 5;
+      } else if (CollisionResetStatemachine == 6) {
+        transmit_can_frame(&ECMP_DIAG_STOP);
+        CollisionResetStatemachine = 7;
+      }
+      if (++timeSpentCollisionReset > 60) {
+        reset_log += "TIMEOUT";
+        UserRequestCollisionReset = false;
+        CollisionResetStatemachine = COMPLETED_STATE;
+        timeSpentCollisionReset = COMPLETED_STATE;
+        cmd_state = CMD_IDLE;
+        state_entered_ms = 0;
       }
     } else if (UserRequestIsolationReset) {
       if (IsolationResetStatemachine == 0) { transmit_can_frame(&ECMP_DIAG_START); IsolationResetStatemachine = 1; }
