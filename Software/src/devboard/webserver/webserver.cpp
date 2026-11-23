@@ -1447,22 +1447,38 @@ static void fill_card_view_aggregate(BatteryCardView& v) {
   v.temperature_min_dC = a.temperature_min_dC;
 }
 
-/* Card background colours, kept as small helpers so the four call sites stay readable */
-static String emulator_status_color() {
+/* Card status accent classes, kept as small helpers so the call sites stay readable */
+static const char* emulator_status_class() {
   switch (get_emulator_status()) {
     case EMULATOR_STATUS::STATUS_WARNING:
-      return "#F5CC00;";
+      return "st-warn";
     case EMULATOR_STATUS::STATUS_ERROR:
-      return "#A70107;";
+      return "st-err";
     case EMULATOR_STATUS::STATUS_UPDATING:
-      return "#2B35AF;";  // Blue in test mode
+      return "st-upd";
     default:
-      return "#2D3F2F;";
+      return "st-ok";
   }
 }
 
-static String system_status_color() {
-  return (datalayer.system.status.system_status == FAULT) ? "#A70107;" : "#2D3F2F;";
+static const char* system_status_class() {
+  return (datalayer.system.status.system_status == FAULT) ? "st-err" : "st-ok";
+}
+
+/* Key-value row helper: muted label on left, crisp bold value on right */
+template <typename Out>
+static void kv_row(Out& out, const char* label, const String& value, const char* val_class = nullptr) {
+  out += "<div class='kv'><span>";
+  out += label;
+  out += "</span><b";
+  if (val_class) {
+    out += " class='";
+    out += val_class;
+    out += "'";
+  }
+  out += ">";
+  out += value;
+  out += "</b></div>";
 }
 
 /* The combined card describes the installation, not a battery, so "Battery charging!" drops its
@@ -1479,192 +1495,163 @@ static String installation_status_text(const char* status) {
   return text;
 }
 
-/* Render one battery card. pack_index 0 is the combined installation, 1-3 are the packs.
-
-   The combined card - or the single pack card when only one battery is configured - carries
-   exactly what leaves for the inverter: the scaled SOC and capacity, the limits the inverter is
-   actually given along with what is setting them, and the charging status.
-
-   A pack card in a multi-battery setup carries only that pack: real SOC and capacity with no
-   scaling, since the SOC window is a system-wide setting that only the inverter ever sees, and
-   the power limits its own BMS asked for rather than the ones the system settled on. */
-static void render_battery_card(String& content, const String& style, const BatteryCardView& v, uint8_t pack_index) {
+/* Render one battery card. pack_index 0 is the combined installation, 1-3 are the packs. */
+static void render_battery_card(String& content, const char* status_cls, const BatteryCardView& v, uint8_t pack_index) {
   const bool multi = (datalayer.system.info.configured_batteries > 1);
   const bool system_card = (pack_index == 0) || !multi;
   const bool scaled = system_card && datalayer.battery_settings.soc_scaling_active;
 
-  /* The card is a stacking context of its own, so the watermark can sit behind the text but in
-     front of the card's background. */
-  content += "<div style='position: relative; isolation: isolate; " + style + "'>";
+  content += "<div class='card card-batt ";
+  content += status_cls;
+  content += "'>";
 
   if (system_card) {
-    /* Software version as a watermark, tilted 30 degrees and kept 30 px inside the card's edges.
-       The frame holding it is absolutely positioned, so the card alone decides its size and it can
-       be a size container. The text, which has to carry the font size because a container's own
-       units refer to an outer container, gets the largest font for which the rotated string
-       fits the frame both across and down. An Arial character averages roughly 0.56 em, so the
-       string is text_em wide and one line high; rotated by 30 degrees it spans
-       text_em * cos(30) + sin(30) across and text_em * sin(30) + cos(30) down, in em. Browsers
-       without container query units use the viewport width instead. */
+    // Subtle version watermark (remove this if-block to hide the watermark completely)
     const float text_em = strlen(version_number) * 0.56f;
     const float width_em = text_em * 0.866f + 0.5f;
     const float height_em = text_em * 0.5f + 0.866f;
     char text_style[120];
     snprintf(text_style, sizeof(text_style),
-             "flex: none; transform: rotate(-30deg); font-size: %.1fvw; font-size: min(%.1fcqw, %.1fcqh);",
+             "flex:none;transform:rotate(-30deg);font-size:%.1fvw;font-size:min(%.1fcqw,%.1fcqh);",
              80.0f / width_em, 100.0f / width_em, 100.0f / height_em);
-    content +=
-        "<div aria-hidden='true' style='position: absolute; inset: 30px; z-index: -1; overflow: hidden; "
-        "container-type: size; display: flex; align-items: center; justify-content: center; "
-        "pointer-events: none; user-select: none; font-weight: bold; line-height: 1; white-space: nowrap; "
-        "color: rgba(255, 255, 255, 0.05);'><span style='";
+    content += "<div aria-hidden='true' class='wm'><span style='";
     content += text_style;
     content += "'>";
     content += html_escape(version_number);
     content += "</span></div>";
   }
 
+  // Top 2x2 hero summary: SOC | Power / Voltage | Current
+  content += "<div class='hero'>";
   if (scaled) {
-    content += "<h4 style='color: white;'>Scaled SOC: " + String(v.reported_soc / 100.0f, 2) +
-               "&percnt; (real: " + String(v.real_soc / 100.0f, 2) + "&percnt;)</h4>";
+    content += "<div class='hm'><span class='hl'>Scaled SOC</span><span class='hv'>" +
+               String(v.reported_soc / 100.0f, 2) + "<small>%</small></span><span class='hsub'>Real " +
+               String(v.real_soc / 100.0f, 2) + "%</span></div>";
   } else {
-    content += "<h4 style='color: white;'>SOC: " + String(v.real_soc / 100.0f, 2) + "&percnt;</h4>";
+    content += "<div class='hm'><span class='hl'>SOC</span><span class='hv'>" + String(v.real_soc / 100.0f, 2) +
+               "<small>%</small></span></div>";
   }
+  content += "<div class='hm'><span class='hl'>Power</span><span class='hv'>" +
+             formatPowerValue((float)v.active_power_W, "", 1) + "</span></div>";
+  content += "<div class='hm'><span class='hl'>Voltage</span><span class='hv'>" + String(v.voltage_dV / 10.0f, 1) +
+             "<small> V</small></span></div>";
+  content += "<div class='hm'><span class='hl'>Current</span><span class='hv'>" + String(v.current_dA / 10.0f, 1) +
+             "<small> A</small></span></div>";
+  content += "</div>";
 
-  // Unknown until the integration has decoded a state of health, rather than the soh_pptt default
-  // shown as if it had been read from the pack. The combined card follows the same rule.
+  // State of health
   if (v.soh_available) {
-    content += "<h4 style='color: white;'>SOH: " + String(v.soh_pptt / 100.0f, 2) + "&percnt;</h4>";
+    kv_row(content, "SOH", String(v.soh_pptt / 100.0f, 2) + "&percnt;");
   } else {
-    content += "<h4 style='color: white;'>SOH: Unknown</h4>";
+    kv_row(content, "SOH", String("Unknown"), "muted");
   }
-  content += "<h4 style='color: white;'>Voltage: " + String(v.voltage_dV / 10.0f, 1) +
-             " V &nbsp; Current: " + String(v.current_dA / 10.0f, 1) + " A</h4>";
-  content += formatPowerValue("Power", (float)v.active_power_W, "", 1);
 
+  // Capacity
   if (scaled) {
-    content +=
-        "<h4 style='color: white;'>Scaled total capacity: " + formatPowerValue(v.reported_total_capacity_Wh, "h", 1) +
-        " (real: " + formatPowerValue(v.total_capacity_Wh, "h", 1) + ")</h4>";
-    content += "<h4 style='color: white;'>Scaled remaining capacity: " +
-               formatPowerValue(v.reported_remaining_capacity_Wh, "h", 1) +
-               " (real: " + formatPowerValue(v.remaining_capacity_Wh, "h", 1) + ")</h4>";
+    kv_row(content, "Scaled total capacity",
+           formatPowerValue(v.reported_total_capacity_Wh, "h", 1) + " <small>(real " +
+               formatPowerValue(v.total_capacity_Wh, "h", 1) + ")</small>");
+    kv_row(content, "Scaled remaining capacity",
+           formatPowerValue(v.reported_remaining_capacity_Wh, "h", 1) + " <small>(real " +
+               formatPowerValue(v.remaining_capacity_Wh, "h", 1) + ")</small>");
   } else {
-    content += formatPowerValue("Total capacity", v.total_capacity_Wh, "h", 1);
-    content += formatPowerValue("Remaining capacity", v.remaining_capacity_Wh, "h", 1);
+    kv_row(content, "Total capacity", formatPowerValue(v.total_capacity_Wh, "h", 1));
+    kv_row(content, "Remaining capacity", formatPowerValue(v.remaining_capacity_Wh, "h", 1));
   }
 
+  // Power & current limits
   if (system_card) {
     const bool stopped = datalayer.system.info.equipment_stop_active;
-    const String limit_color = stopped ? "red" : "white";
-    content += formatPowerValue("Max discharge power", v.max_discharge_power_W, "", 1, limit_color);
-    content += formatPowerValue("Max charge power", v.max_charge_power_W, "", 1, limit_color);
-    content += "<h4 style='color: " + limit_color +
-               ";'>Max discharge current: " + String(v.max_discharge_current_dA / 10.0f, 1) + " A";
+    const char* lim_cls = stopped ? "bad" : nullptr;
+    kv_row(content, "Max discharge power", formatPowerValue(v.max_discharge_power_W, "", 1), lim_cls);
+    kv_row(content, "Max charge power", formatPowerValue(v.max_charge_power_W, "", 1), lim_cls);
+
+    String d_cur = String(v.max_discharge_current_dA / 10.0f, 1) + " A";
     if (!stopped) {
       if (datalayer.battery_settings.remote_settings_limit_discharge) {
-        content += " (Remote)";
+        d_cur += " <small>(Remote)</small>";
       } else if (datalayer.battery_settings.user_settings_limit_discharge) {
-        content += " (Manual)";
+        d_cur += " <small>(Manual)</small>";
       } else {
-        content += " (BMS)";
+        d_cur += " <small>(BMS)</small>";
       }
     }
-    content += "</h4><h4 style='color: " + limit_color +
-               ";'>Max charge current: " + String(v.max_charge_current_dA / 10.0f, 1) + " A";
+    kv_row(content, "Max discharge current", d_cur, lim_cls);
+
+    String c_cur = String(v.max_charge_current_dA / 10.0f, 1) + " A";
     if (!stopped) {
       if (datalayer.battery_settings.remote_settings_limit_charge) {
-        content += " (Remote)";
+        c_cur += " <small>(Remote)</small>";
       } else if (datalayer.battery_settings.user_settings_limit_charge) {
-        content += " (Manual)";
+        c_cur += " <small>(Manual)</small>";
       } else {
-        content += " (BMS)";
+        c_cur += " <small>(BMS)</small>";
       }
     }
-    content += "</h4>";
+    kv_row(content, "Max charge current", c_cur, lim_cls);
   } else {
-    /* A zero here is a limit like any other: this pack's BMS allows nothing right now - full,
-       empty, too cold, faulted - so it shows as 0 W, exactly as the system card would. */
-    content += formatPowerValue("Max discharge power", v.max_discharge_power_W, "", 1);
-    content += formatPowerValue("Max charge power", v.max_charge_power_W, "", 1);
-    content += "<h4 style='color: white;'>Max discharge current: " + String(v.max_discharge_current_dA / 10.0f, 1) +
-               " A</h4><h4 style='color: white;'>Max charge current: " + String(v.max_charge_current_dA / 10.0f, 1) +
-               " A</h4>";
+    kv_row(content, "Max discharge power", formatPowerValue(v.max_discharge_power_W, "", 1));
+    kv_row(content, "Max charge power", formatPowerValue(v.max_charge_power_W, "", 1));
+    kv_row(content, "Max discharge current", String(v.max_discharge_current_dA / 10.0f, 1) + " A");
+    kv_row(content, "Max charge current", String(v.max_charge_current_dA / 10.0f, 1) + " A");
   }
 
-  /* Cells and temperatures are a property of a pack, not of the installation: the combined card
-     would only be repeating the extremes already visible on the cards right below it. The
-     aggregate still carries them, because the inverter is told them. */
+  // Cells & temperatures
   if (pack_index != 0) {
-    content +=
-        "<h4>Cell min/max: " + String(v.cell_min_voltage_mV) + " mV / " + String(v.cell_max_voltage_mV) + " mV</h4>";
+    kv_row(content, "Cell min / max",
+           String(v.cell_min_voltage_mV) + " / " + String(v.cell_max_voltage_mV) + " mV");
     uint16_t cell_delta_mv = v.cell_max_voltage_mV - v.cell_min_voltage_mV;
-    if (cell_delta_mv > v.max_cell_voltage_deviation_mV) {
-      content += "<h4 style='color: red;'>Cell delta: " + String(cell_delta_mv) + " mV</h4>";
-    } else {
-      content += "<h4>Cell delta: " + String(cell_delta_mv) + " mV</h4>";
-    }
-    content += "<h4>Temperature min/max: " + String(v.temperature_min_dC / 10.0f, 1) + " &deg;C / " +
-               String(v.temperature_max_dC / 10.0f, 1) + " &deg;C</h4>";
+    kv_row(content, "Cell delta", String(cell_delta_mv) + " mV",
+           (cell_delta_mv > v.max_cell_voltage_deviation_mV) ? "bad" : nullptr);
+    kv_row(content, "Temperature min / max",
+           String(v.temperature_min_dC / 10.0f, 1) + " / " + String(v.temperature_max_dC / 10.0f, 1) + " &deg;C");
   }
 
   if ((pack_index == 1) && battery && battery->supports_real_BMS_status()) {
-    content += "<h4>Battery BMS status: ";
+    const char* bms_txt = "??";
+    const char* bms_cls = "pill p-dim";
     switch (datalayer.battery.status.real_bms_status) {
       case BMS_ACTIVE:
-        content += String("OK");
+        bms_txt = "OK";
+        bms_cls = "pill p-ok";
         break;
       case BMS_FAULT:
-        content += String("FAULT");
+        bms_txt = "FAULT";
+        bms_cls = "pill p-err";
         break;
       case BMS_DISCONNECTED:
-        content += String("DISCONNECTED");
+        bms_txt = "DISCONNECTED";
+        bms_cls = "pill p-warn";
         break;
       case BMS_STANDBY:
-        content += String("STANDBY");
+        bms_txt = "STANDBY";
         break;
       default:
-        content += String("??");
         break;
     }
-    content += "</h4>";
+    kv_row(content, "Battery BMS status", String(bms_txt), bms_cls);
   }
 
+  // Charging status footer bar
+  content += "<div class='stat-bar'>";
   if (system_card) {
     const char* status = get_charging_status_text(v.current_dA, datalayer.battery_settings.inverter_limits_charge,
                                                   datalayer.battery_settings.inverter_limits_discharge,
                                                   datalayer.battery_settings.user_settings_limit_charge,
                                                   datalayer.battery_settings.user_settings_limit_discharge);
-    // Only the combined card, which is the installation. A single pack keeps its own wording.
-    content += "<h4>" + (pack_index == 0 ? installation_status_text(status) : String(status)) + "</h4>";
+    content += (pack_index == 0 ? installation_status_text(status) : String(status));
   } else if (v.current_dA == 0) {
-    content += "<h4>Battery idle</h4>";
+    content += "Battery idle";
   } else if (v.current_dA < 0) {
-    content += "<h4>Battery discharging!</h4>";
+    content += "Battery discharging!";
   } else {
-    content += "<h4>Battery charging!</h4>";
+    content += "Battery charging!";
   }
-
-  content += "</div>";
+  content += "</div></div>";
 }
 
-/* The main page is split in two. Its styles, buttons and scripts never change, so they are sent
-   straight from flash when the page is opened and never rebuilt. Only the live part in between -
-   the status blocks and the battery cards - is rendered per request, both into the page and on
-   its own for /live, which the page polls instead of reloading itself.
-
-   The live part is rendered into one buffer reserved up front. Arduino's String grows by
-   reallocating, so appending a few hundred pieces onto an empty String is a few hundred chances
-   to ask a heap that has been up for weeks for an ever larger contiguous block - and when one of
-   those fails, concat() drops the append and returns silently, leaving a page with elements
-   missing. Reserving turns those chances into one, and that one is checked. Three packs come to
-   roughly 10 kB, so this is headroom rather than a land grab. The buffer is sent as it is, with
-   no second copy of it on the way out (see MainPageResponse). */
 static constexpr size_t LIVE_RESERVE_BYTES = 12288;
 
-/* Differs on every boot, so a page left open can tell that the emulator restarted - after a
-   reboot or an OTA update - and reload itself to pick up the page of the running firmware. Drawn
-   on first use rather than at startup, when the radio that seeds the RNG may not be up yet. */
 static uint32_t boot_id() {
   static uint32_t id = 0;
   if (id == 0) {
@@ -1675,380 +1662,279 @@ static uint32_t boot_id() {
 
 static bool render_live(CheckedHtml& content) {
   if (content.reserve(LIVE_RESERVE_BYTES)) {
-    /* What the fixed part of the page needs from this render: which button of each pair to show,
-       and which boot served it. */
     char state[96];
     snprintf(state, sizeof(state), "<i id='S' hidden data-b='%08lx' data-p='%d' data-e='%d'></i>",
              (unsigned long)boot_id(), emulator_pause_request_ON ? 1 : 0,
              datalayer.system.info.equipment_stop_active ? 1 : 0);
     content += state;
 
-    // Start content block
-    content += "<div style='background-color: #303E47; padding: 10px; margin-bottom: 10px; border-radius: 50px'>";
-    content += "<h4>";
+    // Device / Network info card
+    content += "<div class='card card-meta'><div class='meta-hd'>";
 #if defined(GIT_TAG) && defined(GITHUB_ORG) && defined(GITHUB_REPO)
-    content += "<a href='https://github.com/" GITHUB_ORG "/" GITHUB_REPO "/releases/tag/" GIT_TAG
-               "' target='_blank' style='color:#fff'>" +
+    content += "<a href='https://github.com/" GITHUB_ORG "/" GITHUB_REPO "/releases/tag/" GIT_TAG "' target='_blank'>" +
                String(version_number) + "</a>";
 #elif defined(GITHUB_PR) && defined(GITHUB_ORG) && defined(GITHUB_REPO)
-    content += "<a href='https://github.com/" GITHUB_ORG "/" GITHUB_REPO "/pull/" GITHUB_PR
-               "' target='_blank' style='color:#fff'>" +
+    content += "<a href='https://github.com/" GITHUB_ORG "/" GITHUB_REPO "/pull/" GITHUB_PR "' target='_blank'>" +
                String(version_number) + "</a>";
 #else
     content += String(version_number);
 #endif
-
-// Show hardware used:
 #ifdef HW_LILYGO
-    content += " running on LilyGo T-CAN485";
+    content += " <small>on LilyGo T-CAN485</small>";
 #endif  // HW_LILYGO
 #ifdef HW_LILYGO2CAN
-    content += " running on LilyGo T_2CAN";
+    content += " <small>on LilyGo T_2CAN</small>";
 #endif  // HW_LILYGO2CAN
 #ifdef HW_BECOM
-    content += " running on BECom";
+    content += " <small>on BECom</small>";
 #endif  // HW_BECOM
 #ifdef HW_STARK
-    content += " running on Stark CMR Module";
+    content += " <small>on Stark CMR Module</small>";
 #endif  // HW_STARK
 #ifdef HW_WAVESHARE
-    content += " running on Waveshare ESP32-S3-RS485-CAN";
+    content += " <small>on Waveshare ESP32-S3-RS485-CAN</small>";
 #endif  // HW_WAVESHARE
     if (datalayer.system.info.CPU_measurement_enabled) {
-      content += " @ " + String(datalayer.system.info.CPU_temperature, 1) + " &deg;C";
+      content += " <small>@ " + String(datalayer.system.info.CPU_temperature, 1) + " &deg;C</small>";
     }
-    content += "</h4><h4>for " + format_ms_string(millis64()) + "</h4>";
+    content += "</div>";
+
+    kv_row(content, "Uptime", format_ms_string(millis64()));
+
     if (datalayer.system.info.performance_measurement_active) {
-      content +=
-          "<h4>Free heap: " + String(ESP.getFreeHeap()) + ", max alloc: " + String(ESP.getMaxAllocHeap()) + "</h4>";
+      kv_row(content, "Free / max alloc heap", String(ESP.getFreeHeap()) + " / " + String(ESP.getMaxAllocHeap()));
       FlashMode_t mode = ESP.getFlashChipMode();
-      content += "<h4>Flash mode: " +
-                 String(mode == FM_QIO    ? "QIO"
-                        : mode == FM_QOUT ? "QOUT"
-                        : mode == FM_DIO  ? "DIO"
-                        : mode == FM_DOUT ? "DOUT"
-                                          : /*mode == FM_UNKNOWN*/ "Unknown") +
-                 ", size: " + String(ESP.getFlashChipSize() / (1024 * 1024)) + " MB</h4>";
-      // Load information
-      content += "<h4>Core task max load: " + String(datalayer.system.status.core_task_max_us) + " us</h4>";
-      content +=
-          "<h4>Core task max load last 10 s: " + String(datalayer.system.status.core_task_10s_max_us) + " us</h4>";
-      content +=
-          "<h4>MQTT function (MQTT task) max load last 10 s: " + String(datalayer.system.status.mqtt_task_10s_max_us) +
-          " us</h4>";
-      content +=
-          "<h4>WIFI function (MQTT task) max load last 10 s: " + String(datalayer.system.status.wifi_task_10s_max_us) +
-          " us</h4>";
-      content += "<h4>Max load @ worst case execution of core task:</h4>";
-      content += "<h4>10ms function timing: " + String(datalayer.system.status.time_snap_10ms_us) + " us</h4>";
-      content += "<h4>Values function timing: " + String(datalayer.system.status.time_snap_values_us) + " us</h4>";
-      content += "<h4>CAN/serial RX function timing: " + String(datalayer.system.status.time_snap_comm_us) + " us</h4>";
-      content += "<h4>CAN TX function timing: " + String(datalayer.system.status.time_snap_cantx_us) + " us</h4>";
+      kv_row(content, "Flash",
+             String(mode == FM_QIO    ? "QIO"
+                    : mode == FM_QOUT ? "QOUT"
+                    : mode == FM_DIO  ? "DIO"
+                    : mode == FM_DOUT ? "DOUT"
+                                      : "Unknown") +
+                 " · " + String(ESP.getFlashChipSize() / (1024 * 1024)) + " MB");
+      kv_row(content, "Core task max load", String(datalayer.system.status.core_task_max_us) + " us");
+      kv_row(content, "Core task max (10s)", String(datalayer.system.status.core_task_10s_max_us) + " us");
+      kv_row(content, "MQTT task max (10s)", String(datalayer.system.status.mqtt_task_10s_max_us) + " us");
+      kv_row(content, "WiFi task max (10s)", String(datalayer.system.status.wifi_task_10s_max_us) + " us");
+      kv_row(content, "Worst 10ms / values",
+             String(datalayer.system.status.time_snap_10ms_us) + " / " +
+                 String(datalayer.system.status.time_snap_values_us) + " us");
+      kv_row(content, "Worst CAN RX / TX",
+             String(datalayer.system.status.time_snap_comm_us) + " / " +
+                 String(datalayer.system.status.time_snap_cantx_us) + " us");
     }
 
-    // SSID/RSSI/channel are WiFi-specific; only show them when configured
     if (!ssid.empty()) {
-      content += "<h4>SSID: " + html_escape(ssid.c_str());
+      String wifi_info = html_escape(ssid.c_str());
       if (wifi_connected()) {
-        // Get and display the signal strength (RSSI) and channel
-        content += " RSSI: " + String(WiFi.RSSI()) + " dBm Ch: " + String(WiFi.channel());
+        wifi_info += " <small>(" + String(WiFi.RSSI()) + " dBm · Ch " + String(WiFi.channel()) + ")</small>";
       }
-      content += "</h4>";
+      kv_row(content, "Wi-Fi", wifi_info);
     }
-    // Reachability/hostname/IP reflect the active interface
+
     if (network_connected()) {
-      content += "<h4>" + html_escape(active_hostname()) + " [" + WiFi.localIP().toString();
+      String net_info = html_escape(active_hostname()) + " <small>[" + WiFi.localIP().toString();
       if (espnow_is_running()) {
-        // MAC is the station address, which is also the source address of the ESPNow
-        // frames - handy when filling in the ESPNow receiver MAC list on another node.
         String mac = WiFi.macAddress();
         mac.toLowerCase();
-        content += ' ';
-        content += mac;
+        net_info += ' ';
+        net_info += mac;
       }
-      content += "]</h4>";
+      net_info += "]</small>";
+      kv_row(content, "Network", net_info);
     } else {
-      // Reached only when no interface is up; keep this interface-agnostic
-      content += "<h4>Network state: Disconnected</h4>";
+      kv_row(content, "Network", String("Disconnected"), "bad");
     }
 
     if (ap_active) {
-      content += "<h4>Access Point active: " + WiFi.softAPIP().toString() + "</h4>";
+      kv_row(content, "Access Point", WiFi.softAPIP().toString());
     }
-
-    // Close the block
     content += "</div>";
 
+    // Protocols card
 #ifndef SMALL_FLASH_DEVICE
     const bool charger_in_use = charger != nullptr;
 #else
-    const bool charger_in_use = false;  // Chargers are left out of the small flash devices
+    const bool charger_in_use = false;
 #endif  // SMALL_FLASH_DEVICE
     if (inverter || battery || charger_in_use || user_selected_shunt_type != ShuntType::None) {
-      // Start a new block with a specific background color
-      content += "<div style='background-color: #333; padding: 10px; margin-bottom: 10px; border-radius: 50px'>";
-
-      // Display which components are used
+      content += "<div class='card'>";
       if (inverter) {
-        content += "<h4 style='color: white;'>Inverter protocol: ";
-        content += inverter->name();
-        content += " ";
-        content += datalayer.system.info.inverter_brand;
-        content += "</h4>";
+        String inv = String(inverter->name()) + " " + String(datalayer.system.info.inverter_brand);
+        kv_row(content, "Inverter protocol", inv);
       }
-
       if (battery) {
-        content += "<h4 style='color: white;'>Battery protocol: ";
-        content += datalayer.system.info.battery_protocol;
+        String batt = String(datalayer.system.info.battery_protocol);
         if (battery3) {
-          content += " ③";
+          batt += " ③";
         } else if (battery2) {
-          content += " ②";
+          batt += " ②";
         }
         if (datalayer.battery.info.chemistry == battery_chemistry_enum::LFP) {
-          content += " (LFP)";
+          batt += " (LFP)";
         }
-        content += "</h4>";
+        kv_row(content, "Battery protocol", batt);
       }
-
       if (user_selected_shunt_type != ShuntType::None) {
-        content += "<h4 style='color: white;'>Measurement: ";
-        content += datalayer.system.info.shunt_protocol;
+        String sh = String(datalayer.system.info.shunt_protocol);
 #ifndef SMALL_FLASH_DEVICE
         if (user_selected_shunt_type == ShuntType::Qnhck2_16) {
-          // Whether its reading is what the inverter gets: running, calibrated and within range
-          content += datalayer.shunt.available ? " <span>✓</span>" : " <span style='color: red;'>✗</span>";
+          sh += datalayer.shunt.available ? " <span class='ok'>✓</span>" : " <span class='bad'>✗</span>";
         }
 #endif  // SMALL_FLASH_DEVICE
-        content += "</h4>";
+        kv_row(content, "Measurement", sh);
       }
-
 #ifndef SMALL_FLASH_DEVICE
       if (charger) {
-        content += "<h4 style='color: white;'>Charger protocol: ";
-        content += charger->name();
-        content += "</h4>";
+        kv_row(content, "Charger protocol", String(charger->name()));
       }
 #endif  // SMALL_FLASH_DEVICE
-
-      // Close the block
       content += "</div>";
     }
 
+    // Battery card(s)
     if (battery) {
       BatteryCardView view;
 
       if (datalayer.system.info.configured_batteries > 1) {
-        /* The whole installation on top, then the packs. Every card keeps all four corners
-           rounded so the shapes stay readable, and the gaps are kept thin so the group still
-           reads as one block. */
         fill_card_view_aggregate(view);
-        render_battery_card(
-            content,
-            "background-color: " + emulator_status_color() + " padding: 10px; margin-bottom: 4px; border-radius: 50px;",
-            view, 0);
+        render_battery_card(content, emulator_status_class(), view, 0);
 
-        content += "<div style='display: flex; width: 100%; gap: 4px;'>";
-        const String pack_style = "flex: 1; background-color: " + system_status_color() +
-                                  " padding: 10px; margin-bottom: 10px; border-radius: 50px;";
+        content += "<div class='pack-row'>";
+        const char* pack_cls = system_status_class();
         fill_card_view(view, datalayer.battery);
-        render_battery_card(content, pack_style, view, 1);
+        render_battery_card(content, pack_cls, view, 1);
         fill_card_view(view, datalayer.battery2);
-        render_battery_card(content, pack_style, view, 2);
+        render_battery_card(content, pack_cls, view, 2);
         if (battery3) {
           fill_card_view(view, datalayer.battery3);
-          render_battery_card(content, pack_style, view, 3);
+          render_battery_card(content, pack_cls, view, 3);
         }
         content += "</div>";
       } else {
-        /* Single battery. The pack and the installation are the same thing, so read the
-           aggregate: it is what the inverter is given, and it already holds this pack's
-           scaled figures. */
         fill_card_view_aggregate(view);
-        render_battery_card(content,
-                            "background-color: " + emulator_status_color() +
-                                " padding: 10px; margin-bottom: 10px; border-radius: 50px;",
-                            view, 1);
+        render_battery_card(content, emulator_status_class(), view, 1);
       }
     }
-    // Block for Contactor status and component request status
-    // Start a new block with gray background color
-    content += "<div style='background-color: #333; padding: 10px; margin-bottom: 10px;border-radius: 50px'>";
 
-    content += "<h4>System status: ";
+    // System & Contactor status card
+    content += "<div class='card'>";
+
+    content += "<div class='kv'><span>System status</span><b>";
     switch (datalayer.system.status.system_status) {
       case ACTIVE:
-        content += String("OK");
+        content += "<span class='pill p-ok'>OK</span>";
         break;
       case UPDATING:
-        content += String("UPDATING");
+        content += "<span class='pill p-upd'>UPDATING</span>";
         break;
       case FAULT:
-        content += String("FAULT ");
-        content += "<button onclick='Events()'>Inspect reason</button> ";
+        content += "<span class='pill p-err'>FAULT</span><button class='btn-sm' onclick='Events()'>Inspect</button>";
         break;
       case INACTIVE:
-        content += String("INACTIVE");
+        content += "<span class='pill p-dim'>INACTIVE</span>";
         break;
       case STANDBY:
-        content += String("STANDBY");
+        content += "<span class='pill p-warn'>STANDBY</span>";
         break;
       default:
-        content += String("Unknown");
+        content += "<span class='pill p-dim'>Unknown</span>";
         break;
     }
-    content += "</h4>";
+    content += "</b></div>";
 
     if (emulator_pause_status == NORMAL) {
-      content += "<h4>Power status: " + String(get_emulator_pause_status().c_str()) + " </h4>";
+      kv_row(content, "Power status", String(get_emulator_pause_status().c_str()), "pill p-ok");
     } else {
-      content += "<h4 style='color: red;'>Power status: " + String(get_emulator_pause_status().c_str()) + " </h4>";
+      kv_row(content, "Power status", String(get_emulator_pause_status().c_str()), "pill p-err");
     }
 
-    content += "<h4>Emulator allows contactor closing: ";
-    if (datalayer.system.status.system_status == FAULT) {
-      content += "<span style='color: red;'>✗</span>";
-    } else {
-      content += "<span>✓</span>";
-    }
-    content += "<br>Inverter allows contactor closing: ";
-    if (datalayer.system.status.inverter_allows_contactor_closing == true) {
-      content += "<span>✓</span></h4>";
-    } else {
-      content += "<span style='color: red;'>✗</span></h4>";
-    }
+    kv_row(content, "Emulator allows contactors",
+           datalayer.system.status.system_status == FAULT ? String("✗") : String("✓"),
+           datalayer.system.status.system_status == FAULT ? "bad" : "ok");
+    kv_row(content, "Inverter allows contactors",
+           datalayer.system.status.inverter_allows_contactor_closing ? String("✓") : String("✗"),
+           datalayer.system.status.inverter_allows_contactor_closing ? "ok" : "bad");
+
     if (battery2) {
-      content += "<h4>2ⁿᵈ battery allowed to join: ";
-      if (datalayer.system.status.battery2_allowed_contactor_closing == true) {
-        content += "<span>✓</span>";
-      } else {
-        content += "<span style='color: red;'>✗<br>(voltage mismatch)</span>";
-      }
-      content += "</h4>";
+      kv_row(content, "2ⁿᵈ battery allowed to join",
+             datalayer.system.status.battery2_allowed_contactor_closing ? String("✓") : String("✗ (voltage mismatch)"),
+             datalayer.system.status.battery2_allowed_contactor_closing ? "ok" : "bad");
     }
     if (battery3) {
-      content += "<h4>3ʳᵈ battery allowed to join: ";
-      if (datalayer.system.status.battery3_allowed_contactor_closing == true) {
-        content += "<span>✓</span>";
-      } else {
-        content += "<span style='color: red;'>✗<br>(voltage mismatch)</span>";
-      }
-      content += "</h4>";
+      kv_row(content, "3ʳᵈ battery allowed to join",
+             datalayer.system.status.battery3_allowed_contactor_closing ? String("✓") : String("✗ (voltage mismatch)"),
+             datalayer.system.status.battery3_allowed_contactor_closing ? "ok" : "bad");
     }
 
     if (!contactor_control_enabled) {
-      // The explanation is the "nocntctrl" entry of help.json, behind the button help.js adds.
-      content += "<h4 data-h=nocntctrl>Contactors control — non-exclusive</h4>" HELP_SCRIPT;
-    } else {  //contactor_control_enabled TRUE
-      content += "<h4>Contactors control — state: ";
+      content += "<div class='kv'><span data-h=nocntctrl>Contactors control</span><b class='pill p-dim'>Non-exclusive</b></div>" HELP_SCRIPT;
+    } else {
+      String c_state;
+      const char* c_cls = "pill p-dim";
       if (datalayer.system.status.contactors_engaged == 0) {
-        content += "<span style='color: red;'>OFF<br>(DISCONNECTED)</span>";
+        c_state = "OFF (DISCONNECTED)";
+        c_cls = "pill p-err";
       } else if (datalayer.system.status.contactors_engaged == 1) {
-        if (pwm_contactor_control) {
-          content += "<span style='color: green;'>Economized</span>";
-        } else {
-          content += "<span style='color: green;'>ON</span>";
-        }
+        c_state = pwm_contactor_control ? "Economized" : "ON";
+        c_cls = "pill p-ok";
       } else if (datalayer.system.status.contactors_engaged == 2) {
-        content += "<span style='color: red;'>OFF<br>(FAULT)</span>";
+        c_state = "OFF (FAULT)";
+        c_cls = "pill p-err";
       } else if (datalayer.system.status.contactors_engaged == 3) {
-        content += "<span style='color: orange;'>PRECHARGE</span>";
+        c_state = "PRECHARGE";
+        c_cls = "pill p-warn";
       }
-      content += "</h4>";
+      kv_row(content, "Contactors control", c_state, c_cls);
+
       if (datalayer.system.status.contactors_engaged == 2) {
-        // Shown outright rather than behind a help button: it says what to do now, offline too.
         content +=
-            "<p>Emulator spent too much time in critical FAULT event. Investigate event causing this via Events "
-            "page. Reboot required to resume operation!</p>";
+            "<p class='warn-msg'>Emulator spent too much time in critical FAULT event. Investigate event causing this "
+            "via Events page. Reboot required to resume operation!</p>";
       }
       if (contactor_control_enabled_double_battery && battery2) {
-        content += "<h4>Contactor for 2ⁿᵈ — state: ";
         if (pwm_contactor_control) {
-          if (datalayer.system.status.contactors_battery2_engaged) {
-            content += "<span style='color: green;'>Economized</span>";
-          } else {
-            content += "<span style='color: red;'>OFF</span>";
-          }
-        } else if (
-            esp32hal->SECOND_BATTERY_CONTACTORS_PIN() !=
-            GPIO_NUM_NC) {  // No PWM_CONTACTOR_CONTROL , we can read the pin and see feedback. Helpful if channel overloaded
-          if (digitalRead(esp32hal->SECOND_BATTERY_CONTACTORS_PIN()) == HIGH) {
-            content += "<span style='color: green;'>ON</span>";
-          } else {
-            content += "<span style='color: red;'>OFF</span>";
-          }
-        }  //no PWM_CONTACTOR_CONTROL
-        content += "</h4>";
+          kv_row(content, "Contactor 2ⁿᵈ",
+                 datalayer.system.status.contactors_battery2_engaged ? String("Economized") : String("OFF"),
+                 datalayer.system.status.contactors_battery2_engaged ? "pill p-ok" : "pill p-err");
+        } else if (esp32hal->SECOND_BATTERY_CONTACTORS_PIN() != GPIO_NUM_NC) {
+          bool on = digitalRead(esp32hal->SECOND_BATTERY_CONTACTORS_PIN()) == HIGH;
+          kv_row(content, "Contactor 2ⁿᵈ", on ? String("ON") : String("OFF"), on ? "pill p-ok" : "pill p-err");
+        }
       }
       if (contactor_control_enabled_triple_battery && battery3) {
-        content += "<h4>Contactor for 3ʳᵈ — state: ";
         if (pwm_contactor_control) {
-          if (datalayer.system.status.contactors_battery3_engaged) {
-            content += "<span style='color: green;'>Economized</span>";
-          } else {
-            content += "<span style='color: red;'>OFF</span>";
-          }
-        } else if (
-            esp32hal->TRIPLE_BATTERY_CONTACTORS_PIN() !=
-            GPIO_NUM_NC) {  // No PWM_CONTACTOR_CONTROL , we can read the pin and see feedback. Helpful if channel overloaded
-          if (digitalRead(esp32hal->TRIPLE_BATTERY_CONTACTORS_PIN()) == HIGH) {
-            content += "<span style='color: green;'>ON</span>";
-          } else {
-            content += "<span style='color: red;'>OFF</span>";
-          }
-        }  //no PWM_CONTACTOR_CONTROL
-        content += "</h4>";
+          kv_row(content, "Contactor 3ʳᵈ",
+                 datalayer.system.status.contactors_battery3_engaged ? String("Economized") : String("OFF"),
+                 datalayer.system.status.contactors_battery3_engaged ? "pill p-ok" : "pill p-err");
+        } else if (esp32hal->TRIPLE_BATTERY_CONTACTORS_PIN() != GPIO_NUM_NC) {
+          bool on = digitalRead(esp32hal->TRIPLE_BATTERY_CONTACTORS_PIN()) == HIGH;
+          kv_row(content, "Contactor 3ʳᵈ", on ? String("ON") : String("OFF"), on ? "pill p-ok" : "pill p-err");
+        }
       }
     }
-
-    // Close the block
     content += "</div>";
 
+    // Charger card
 #ifndef SMALL_FLASH_DEVICE
     if (charger) {
-      // Start a new block with orange background color
-      content += "<div style='background-color: #FF6E00; padding: 10px; margin-bottom: 10px;border-radius: 50px'>";
-
-      content += "<h4>Charger HV Enabled: ";
-      if (datalayer.charger.charger_HV_enabled) {
-        content += "<span>✓</span>";
-      } else {
-        content += "<span style='color: red;'>✗</span>";
-      }
-      content += "</h4>";
-
-      content += "<h4>Charger Aux12v Enabled: ";
-      if (datalayer.charger.charger_aux12V_enabled) {
-        content += "<span>✓</span>";
-      } else {
-        content += "<span style='color: red;'>✗</span>";
-      }
-      content += "</h4>";
+      content += "<div class='card card-batt st-chg'>";
+      kv_row(content, "Charger HV enabled", datalayer.charger.charger_HV_enabled ? String("✓") : String("✗"),
+             datalayer.charger.charger_HV_enabled ? "ok" : "bad");
+      kv_row(content, "Charger Aux 12V enabled", datalayer.charger.charger_aux12V_enabled ? String("✓") : String("✗"),
+             datalayer.charger.charger_aux12V_enabled ? "ok" : "bad");
 
       auto chgPwrDC = charger->outputPowerDC();
       auto chgEff = charger->efficiency();
-
-      content += formatPowerValue("Charger Output Power", chgPwrDC, "", 1);
+      kv_row(content, "Charger output power", formatPowerValue(chgPwrDC, "", 1));
       if (charger->efficiencySupported()) {
-        content += "<h4 style='color: white;'>Charger Efficiency: " + String(chgEff) + "%</h4>";
+        kv_row(content, "Charger efficiency", String(chgEff) + "%");
       }
-
-      float HVvol = charger->HVDC_output_voltage();
-      float HVcur = charger->HVDC_output_current();
-      float LVvol = charger->LVDC_output_voltage();
-      float LVcur = charger->LVDC_output_current();
-
-      content += "<h4 style='color: white;'>Charger HVDC Output V: " + String(HVvol, 2) + " V</h4>";
-      content += "<h4 style='color: white;'>Charger HVDC Output I: " + String(HVcur, 2) + " A</h4>";
-      content += "<h4 style='color: white;'>Charger LVDC Output I: " + String(LVcur, 2) + "</h4>";
-      content += "<h4 style='color: white;'>Charger LVDC Output V: " + String(LVvol, 2) + "</h4>";
-
-      float ACcur = charger->AC_input_current();
-      float ACvol = charger->AC_input_voltage();
-
-      content += "<h4 style='color: white;'>Charger AC Input V: " + String(ACvol, 2) + " VAC</h4>";
-      content += "<h4 style='color: white;'>Charger AC Input I: " + String(ACcur, 2) + " A</h4>";
-
+      kv_row(content, "HVDC output V / I",
+             String(charger->HVDC_output_voltage(), 2) + " V / " + String(charger->HVDC_output_current(), 2) + " A");
+      kv_row(content, "LVDC output V / I",
+             String(charger->LVDC_output_voltage(), 2) + " V / " + String(charger->LVDC_output_current(), 2) + " A");
+      kv_row(content, "AC input V / I",
+             String(charger->AC_input_voltage(), 2) + " VAC / " + String(charger->AC_input_current(), 2) + " A");
       content += "</div>";
     }
 #endif  // SMALL_FLASH_DEVICE
@@ -2056,25 +1942,75 @@ static bool render_live(CheckedHtml& content) {
   return content.good();
 }
 
-/* The fixed part of the main page, around the live part. The styles and the header come before
-   it; the buttons and the scripts after it. The buttons whose label follows the emulator's state
-   come in pairs, both hidden until the script shows the right one from the live part's state. */
 static const char main_page_head[] =
-    R"html(<style>body{background-color:black;color:white}
-button{background-color:#505E67;color:white;border:none;padding:10px 20px;margin-bottom:20px;cursor:pointer;border-radius:10px}
-button:hover{background-color:#3A4A52}
-h2{font-size:1.2em;margin:.3em 0 .5em}
-h4{margin:.6em 0;line-height:1.2}
+    R"html(<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{background:#121316;color:#f3f5f8;text-align:left}
+a{color:#93c5fd;text-decoration:none}
+a:hover{text-decoration:underline}
+.topbar{display:flex;align-items:center;justify-content:space-between;margin:2px 2px 14px}
+.topbar h2{font-size:1.25rem;font-weight:700;margin:0;letter-spacing:-.02em}
+.topbar h2 a{color:#f3f5f8;text-decoration:none}
+.card{position:relative;isolation:isolate;background:#212327;border:1px solid #2e3138;border-radius:16px;padding:14px 16px;margin-bottom:12px;overflow:hidden}
+.card-batt{border-top:3px solid #22c55e}
+.st-ok{border-top-color:#22c55e;background:linear-gradient(180deg,rgba(34,197,94,.09) 0%,#212327 96px)}
+.st-warn{border-top-color:#f59e0b;background:linear-gradient(180deg,rgba(245,158,11,.12) 0%,#212327 96px)}
+.st-err{border-top-color:#ef4444;background:linear-gradient(180deg,rgba(239,68,68,.14) 0%,#212327 96px)}
+.st-upd{border-top-color:#3b82f6;background:linear-gradient(180deg,rgba(59,130,246,.12) 0%,#212327 96px)}
+.st-chg{border-top-color:#f97316;background:linear-gradient(180deg,rgba(249,115,22,.12) 0%,#212327 96px)}
+.wm{position:absolute;inset:24px;z-index:-1;overflow:hidden;container-type:size;display:flex;align-items:center;justify-content:center;pointer-events:none;user-select:none;font-weight:700;line-height:1;white-space:nowrap;color:rgba(255,255,255,.03)}
+.hero{display:grid;grid-template-columns:1fr 1fr;border-bottom:1px dashed #32363f;margin-bottom:6px}
+.hm{padding:6px 4px 12px}
+.hm:nth-child(2n){padding-left:16px;border-left:1px dashed #32363f}
+.hm:nth-child(n+3){border-top:1px dashed #32363f;padding-top:12px}
+.hl{display:block;font-size:.82rem;color:#8d939e;margin-bottom:4px;font-weight:500}
+.hv{display:block;font-size:1.55rem;font-weight:700;color:#f5f7fa;line-height:1.15;letter-spacing:-.02em}
+.hv small{font-size:.88rem;font-weight:500;color:#8d939e}
+.hsub{display:block;font-size:.76rem;color:#8d939e;margin-top:3px}
+.kv{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:8px 2px;border-bottom:1px dashed #2c3038;font-size:.93rem;line-height:1.35}
+.kv:last-child{border-bottom:0;padding-bottom:2px}
+.kv>span{color:#8d939e;font-weight:400;flex-shrink:0}
+.kv>b{color:#f3f5f8;font-weight:600;text-align:right;word-break:break-word}
+.kv>b small{font-weight:400;color:#8d939e}
+.meta-hd{font-size:.92rem;font-weight:600;color:#e5e7eb;padding:0 2px 8px;margin-bottom:2px;border-bottom:1px dashed #2c3038}
+.meta-hd a{color:#f3f5f8}
+.meta-hd small{font-weight:400;color:#8d939e}
+.pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:.82rem;font-weight:600}
+.p-ok{background:rgba(34,197,94,.16);color:#4ade80}
+.p-warn{background:rgba(245,158,11,.16);color:#fbbf24}
+.p-err{background:rgba(239,68,68,.18);color:#f87171}
+.p-upd{background:rgba(59,130,246,.18);color:#60a5fa}
+.p-dim{background:#2a2d35;color:#cbd5e1}
+.stat-bar{margin-top:10px;padding:9px 12px;border-radius:10px;background:#181a1e;border:1px solid #2b2e36;text-align:center;font-size:.88rem;font-weight:600;color:#e2e8f0}
+.ok{color:#4ade80}
+.bad{color:#f87171}
+.muted{color:#8d939e!important}
+.pack-row{display:flex;gap:10px}
+.pack-row>.card{flex:1;min-width:0}
+@media(max-width:600px){.pack-row{flex-direction:column}}
+.warn-msg{margin:10px 0 2px;padding:10px 12px;border-radius:10px;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#fca5a5;font-size:.88rem;line-height:1.4}
 #live{cursor:pointer;transition:opacity .2s;-webkit-tap-highlight-color:transparent}
+#note{margin:0 0 10px;padding:8px 12px;border-radius:10px;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.35);color:#fbbf24;font-size:.88rem;text-align:center}
+.actions{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;margin-top:14px}
+button{background:#212327;color:#f3f5f8;border:1px solid #32363f;padding:11px 14px;cursor:pointer;border-radius:12px;font:500 .88rem/1.2 inherit;transition:background .15s,border-color .15s}
+button:hover{background:#2a2d34;border-color:#454b58}
+.btn-sm{padding:4px 10px;border-radius:8px;font-size:.8rem;margin-left:8px}
+.estop-row{margin-top:10px}
+.estop-row button{width:100%;padding:12px 16px;font-weight:600;border:0}
+.btn-stop{background:#dc2626;color:#fff}
+.btn-stop:hover{background:#b91c1c}
+.btn-go{background:#16a34a;color:#fff}
+.btn-go:hover{background:#15803d}
 </style>
-<h2><a href='https://dalathegreat.github.io/Battery-Emulator-Wiki/' target='_blank' rel='noopener' style='color:inherit'>Battery Emulator</a></h2>
-<div id='bxUpd' style='text-align:center'></div><h4 id='note' hidden style='color:#F5CC00'></h4><div id='live'>)html";
+<div class='topbar'><h2><a href='https://dalathegreat.github.io/Battery-Emulator-Wiki/' target='_blank' rel='noopener'>Battery Emulator</a></h2></div>
+<div id='bxUpd' style='text-align:center'></div><h4 id='note' hidden></h4><div id='live'>)html";
 
 static const char main_page_buttons[] =
-    R"html(</div><button id='P0' hidden onclick="if(confirm('Are you sure you want to pause charging and discharging? This will set the maximum charge and discharge values to zero, preventing any further power flow.')) { PauseBattery(true); }">Pause charge/discharge</button><button id='P1' hidden onclick='PauseBattery(false)'>Resume charge/discharge</button> <button onclick="location='/update'">Perform OTA update</button> <button onclick="location='/settings'">Change Settings</button> <button onclick="location='/advanced'">More Battery/Cell Info</button> <button onclick="location='/canreplay'">CAN tools</button> )html";
-static const char main_page_log_button[] = "<button onclick=\"location='/log'\">Log</button> ";
+    R"html(</div><div class='actions'><button id='P0' hidden onclick="if(confirm('Are you sure you want to pause charging and discharging? This will set the maximum charge and discharge values to zero, preventing any further power flow.')) { PauseBattery(true); }">Pause charge/discharge</button><button id='P1' hidden onclick='PauseBattery(false)'>Resume charge/discharge</button><button onclick="location='/update'">Perform OTA update</button><button onclick="location='/settings'">Change Settings</button><button onclick="location='/advanced'">More Battery/Cell Info</button><button onclick="location='/canreplay'">CAN tools</button>)html";
+static const char main_page_log_button[] = "<button onclick=\"location='/log'\">Log</button>";
 static const char main_page_more_buttons[] =
-    "<button onclick='Events()'>Events</button> <button onclick='askReboot()'>Reboot Emulator</button> ";
+    "<button onclick='Events()'>Events</button><button onclick='askReboot()'>Reboot Emulator</button>";
 static const char main_page_logout_button[] = "<button onclick=\"location='/logout'\">Logout</button>";
 
 #ifdef GIT_TAG
@@ -2083,7 +2019,7 @@ static const char main_page_logout_button[] = "<button onclick=\"location='/logo
   R"js(<script>(function(){var cur=')js" GIT_TAG R"js(';var el=document.getElementById('bxUpd');if(!el)return;
 function p(v){return v.replace(/^v/,'').split('.').map(function(x){return parseInt(x,10)||0;});}
 function nw(a,b){for(var i=0;i<Math.max(a.length,b.length);i++){var x=a[i]||0,y=b[i]||0;if(x>y)return true;if(x<y)return false;}return false;}
-function show(t,u){if(nw(p(t),p(cur)))el.innerHTML="<a href='"+u+"' target='_blank' style='display:inline-block;margin:2px 0 10px;padding:8px 16px;background:#505E67;border:1px solid #4caf50;border-radius:10px;color:#fff;font-weight:bold;text-decoration:none'>&#128276; New version "+t+" available &rarr;</a>";}
+function show(t,u){if(nw(p(t),p(cur)))el.innerHTML="<a href='"+u+"' target='_blank' style='display:inline-block;margin:2px 0 12px;padding:8px 16px;background:#212327;border:1px solid #22c55e;border-radius:10px;color:#4ade80;font-weight:600;text-decoration:none'>&#128276; New version "+t+" available &rarr;</a>";}
 var c=null;try{c=JSON.parse(localStorage.getItem('beUpd'));}catch(e){}var now=Date.now();
 if(c&&c.t&&(now-c.t)<21600000){show(c.tag,c.url);return;}
 fetch('https://api.github.com/repos/dalathegreat/Battery-Emulator/releases/latest').then(function(r){return r.json();}).then(function(d){if(!d||!d.tag_name)return;try{localStorage.setItem('beUpd',JSON.stringify({t:now,tag:d.tag_name,url:d.html_url}));}catch(e){}show(d.tag_name,d.html_url);}).catch(function(){});
@@ -2092,25 +2028,8 @@ fetch('https://api.github.com/repos/dalathegreat/Battery-Emulator/releases/lates
 #define MAIN_PAGE_UPDATE_CHECK ""
 #endif
 
-/* The page script polls /live and swaps it in, instead of reloading the whole page:
-   - A hidden tab does not poll at all; it catches up the moment it is shown again.
-   - A failed poll keeps what is on screen and retries in 5 s. From the second failure in a row
-     the data is dimmed and the reason shown, so stale numbers never pass for fresh ones.
-   - A 403 means the request was refused (password protection off, not from the local network),
-     which retrying does not change. Polling stops at once and the reason is shown; showing the
-     tab again does not restart it, only a tap or click on the live part or the note does.
-   - A poll answered by a different boot means the emulator restarted (reboot, OTA update), so
-     the page reloads to get the page of the firmware now running. Rebooting from this page just
-     keeps polling until that happens, instead of navigating away after a fixed delay.
-   - Pause and the contactor buttons refresh the live part right away instead of reloading.
-   - A tap or click on the live part (or on the note above it) refreshes it at once, dimming it
-     briefly as acknowledgement. Not when it lands on a link, a button or a help text of its own,
-     or ends a text selection, and not within 1 s of the last request, so tapping away cannot
-     hammer the emulator. A tap that fails is reported at once, without waiting for a second.
-   Plain ES5, so a browser too old for fetch() still parses it and falls back to reloading. The
-   page does without COMMON_JAVASCRIPT: its reboot() would navigate away after a fixed delay. */
 static const char main_page_end[] =
-    R"html(<br/><button id='E0' hidden style="background:red;color:white;cursor:pointer;" onclick="if(confirm('This action will attempt to open contactors on the battery. Are you sure?')) { estop(true); }">Open Contactors</button><button id='E1' hidden style="background:green;color:white;cursor:pointer;" onclick="if(confirm('This action will attempt to close contactors and enable power transfer. Are you sure?')) { estop(false); }">Close Contactors</button><br/>
+    R"html(</div><div class='estop-row'><button id='E0' class='btn-stop' hidden onclick="if(confirm('This action will attempt to open contactors on the battery. Are you sure?')) { estop(true); }">Open Contactors</button><button id='E1' class='btn-go' hidden onclick="if(confirm('This action will attempt to close contactors and enable power transfer. Are you sure?')) { estop(false); }">Close Contactors</button></div>
 <script>
 function Events(){location='/events'}
 function g(i){return document.getElementById(i)}
@@ -2139,11 +2058,9 @@ document.addEventListener('visibilitychange',tick);
 B=state();later(B?15000:5000);
 </script>)html" MAIN_PAGE_UPDATE_CHECK INDEX_HTML_FOOTER;
 
-// Shown in place of the live part when there is not enough memory to render it. The page retries
-// on its own, and fills in as soon as a render succeeds.
 static const char main_page_low_memory[] =
-    "<h4 style='color: #F5CC00;'>Not enough free memory to render this page right now. Retrying in a few "
-    "seconds.</h4>";
+    "<div class='card'><div class='stat-bar' style='color:#fbbf24'>Not enough free memory to render this page right "
+    "now. Retrying in a few seconds.</div></div>";
 
 namespace {
 // Only one /live answer is out at a time; see send_main_page().
