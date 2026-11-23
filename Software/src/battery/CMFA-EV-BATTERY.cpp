@@ -1,8 +1,10 @@
 #include "CMFA-EV-BATTERY.h"
 #include <Arduino.h>
+#include <Preferences.h>
 #include <cstring>
 #include "../communication/can/comm_can.h"
 #include "../datalayer/datalayer.h"
+#include "../devboard/utils/common_functions.h"  // For crc8_table_SAE_J1850_ZER0
 #include "../devboard/utils/events.h"
 #include "BATTERIES.h"
 
@@ -14,6 +16,95 @@ static bool s_pending_reboot = false;
 static unsigned long s_reboot_req_ms = 0;
 static bool s_has_rx_127 = false;
 
+// Fast UDS scan list for Spring v2 (all 72 cells arrive via broadcast 0x5B5..0x5F7)
+static const uint16_t s_v2_pid_scan_list[] = {
+    0x91C1, 0x9261, 0x91CF, 0x912B, 0x9002, 0x9001, 0x9003, 0x9005, 0x9006, 0x9007,
+    0x9008, 0x9009, 0x900A, 0x925D, 0x9284, 0x9012, 0x9013, 0x9014, 0x900E, 0x900F,
+    0x9018, 0x9011, 0x9019, 0x901A, 0x9259, 0x925C, 0x9243, 0x9245, 0x9281,
+};
+
+// Full UDS scan list for Spring v1
+static const uint16_t s_v1_pid_scan_list[] = {
+    0x91CF, 0x91C1, 0x912B, 0x901E, 0x901F, 0x9003, 0x9006, 0x9007, 0x9009, 0x9008,
+    0x900A, 0x9011, 0x9243, 0x9245, 0x9001, 0x9002, 0x900D, 0x9012, 0x9013, 0x9014,
+    0x900E, 0x900F, 0x9018, 0x9019, 0x901A, 0x91CF, 0x91C1, 0x912B, 0x901E, 0x901F,
+    0x9021, 0x9022, 0x9023, 0x9024, 0x9025, 0x9026, 0x9027, 0x9028, 0x9029, 0x902A,
+    0x902B, 0x902C, 0x902D, 0x902E, 0x902F, 0x9030, 0x9031, 0x9032, 0x9033, 0x9034,
+    0x9035, 0x9036, 0x9037, 0x9038, 0x9039, 0x903A, 0x903B, 0x903C, 0x903D, 0x903E,
+    0x903F, 0x9041, 0x9042, 0x9043, 0x9044, 0x9045, 0x9046, 0x9047, 0x9048, 0x9049,
+    0x904A, 0x904B, 0x904C, 0x904D, 0x904E, 0x904F, 0x9050, 0x9051, 0x9052, 0x9053,
+    0x9054, 0x9055, 0x9056, 0x9057, 0x9058, 0x9059, 0x905A, 0x905B, 0x905C, 0x905D,
+    0x905E, 0x905F, 0x9061, 0x9062, 0x9063, 0x9064, 0x9065, 0x9066, 0x9067, 0x9068,
+    0x9069, 0x906A,
+};
+
+void CmfaEvBattery::lock_pack_version(PackVersion ver) {
+  if (detected_pack == ver && ver != PACK_UNKNOWN) {
+    return;
+  }
+  detected_pack = ver;
+
+  // Save detected pack version to NVS ("bat-emulator" namespace is wiped on factory reset)
+  Preferences prefs;
+  if (prefs.begin("bat-emulator", false)) {
+    uint8_t cur_saved = prefs.getUChar("SPRING_VER", 0);
+    if (ver == PACK_UNKNOWN) {
+      if (cur_saved != 0) prefs.remove("SPRING_VER");
+    } else if (cur_saved != static_cast<uint8_t>(ver)) {
+      prefs.putUChar("SPRING_VER", static_cast<uint8_t>(ver));
+    }
+    prefs.end();
+  }
+
+  if (ver == PACK_V1) {
+    strncpy(datalayer.system.info.battery_protocol, "Dacia Spring v1 (CMFA 27kWh)", 63);
+    datalayer.system.info.battery_protocol[63] = '\0';
+    setup_uds(0x79B, 0x7BB);
+    set_pid_scan_list(s_v1_pid_scan_list, sizeof(s_v1_pid_scan_list) / sizeof(s_v1_pid_scan_list[0]));
+  } else if (ver == PACK_V2) {
+    strncpy(datalayer.system.info.battery_protocol, "Dacia Spring v2 (BBG24 26.8kWh)", 63);
+    datalayer.system.info.battery_protocol[63] = '\0';
+    setup_uds(0x18DADBF1, 0x18DAF1DB);
+    set_pid_scan_list(s_v2_pid_scan_list, sizeof(s_v2_pid_scan_list) / sizeof(s_v2_pid_scan_list[0]));
+  } else {
+    strncpy(datalayer.system.info.battery_protocol, Name, 63);
+    datalayer.system.info.battery_protocol[63] = '\0';
+    setup_uds(0x79B, 0x7BB);
+    set_pid_scan_list(s_v1_pid_scan_list, sizeof(s_v1_pid_scan_list) / sizeof(s_v1_pid_scan_list[0]));
+  }
+}
+
+uint8_t CmfaEvBattery::v2_calculate_crc(const CAN_frame& frame, uint8_t crc_xor, int8_t crc_index) {
+  uint8_t crc = 0;
+  for (uint8_t j = 0; j < 8; j++) {
+    if (j == crc_index) continue;
+    uint8_t b = (j < frame.DLC) ? frame.data.u8[j] : 0x00;
+    crc = crc8_table_SAE_J1850_ZER0[(crc ^ b) & 0xFF];
+  }
+  return crc ^ crc_xor;
+}
+
+bool CmfaEvBattery::v2_is_corrupt(const CAN_frame& rx_frame, uint8_t crc_xor, int8_t crc_index) {
+  return v2_calculate_crc(rx_frame, crc_xor, crc_index) != rx_frame.data.u8[crc_index];
+}
+
+void CmfaEvBattery::v2_decode_5_cells(const CAN_frame& rx_frame, uint8_t start_cell_idx) {
+  if (start_cell_idx + 5 > 72) return;
+  const uint8_t* d = rx_frame.data.u8;
+  uint16_t raws[5] = {
+      static_cast<uint16_t>((d[0] << 4) | (d[1] >> 4)),
+      static_cast<uint16_t>(((d[1] & 0x0F) << 8) | d[2]),
+      static_cast<uint16_t>((d[3] << 4) | (d[4] >> 4)),
+      static_cast<uint16_t>(((d[4] & 0x0F) << 8) | d[5]),
+      static_cast<uint16_t>((d[6] << 4) | (d[7] >> 4)),
+  };
+  for (uint8_t i = 0; i < 5; i++) {
+    if (raws[i] != 0x0FFF && raws[i] > 500 && raws[i] < 2500) {
+      datalayer_battery->status.cell_voltages_mV[start_cell_idx + i] = raws[i] + 2000;
+    }
+  }
+}
+
 uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
   uint32_t calc_soc = raw_SOC / 4;
   return (calc_soc > 10000) ? 10000 : (uint16_t)calc_soc;
@@ -21,6 +112,14 @@ uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
 
 void CmfaEvBattery::set_fake_soh(float mode) {
   int cmd = (int)(mode + 0.5f);
+  if (cmd == 3) {
+    // Clear saved pack version and re-run auto-detection
+    s_has_rx_127 = false;
+    wakeup_started = false;
+    operating_mode = 0;
+    lock_pack_version(PACK_UNKNOWN);
+    return;
+  }
   if (operating_mode == 2) {
     s_pending_reboot = true;
     s_reboot_req_ms = millis();
@@ -44,6 +143,78 @@ void CmfaEvBattery::update_values() {
   if (operating_mode == 2 || s_pending_reboot) {
     datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
   }
+
+  if (detected_pack == PACK_V2) {
+    if (soh_average != 10000 && soh_average != 0) {
+      datalayer_battery->status.soh_pptt = (soh_average <= 205) ? (soh_average * 50) : soh_average;
+    } else {
+      datalayer_battery->status.soh_pptt = v2_soh_broadcast_pptt;
+    }
+
+    if (soc_u > 0) {
+      datalayer_battery->status.real_soc = (soc_u <= 205) ? (soc_u * 50) : soc_u;
+    } else if (v2_soc_459_pptt > 0) {
+      datalayer_battery->status.real_soc = v2_soc_459_pptt;
+    }
+
+    if (v2_pack_voltage_dV > 1500) {
+      datalayer_battery->status.voltage_dV = v2_pack_voltage_dV;
+    }
+    if (v2_current_valid) {
+      datalayer_battery->status.current_dA = v2_current_146_dA;
+    } else if (averaged_current_raw != 32640) {
+      datalayer_battery->status.current_dA = ((int32_t)averaged_current_raw - 32640) * 0.3125f;
+    }
+
+    datalayer_battery->info.total_capacity_Wh = 26800;
+    datalayer_battery->status.remaining_capacity_Wh = static_cast<uint32_t>(
+        (static_cast<double>(datalayer_battery->status.real_soc) / 10000.0) *
+        datalayer_battery->info.total_capacity_Wh);
+
+    if (operating_mode == 2) {
+      datalayer_battery->status.max_charge_power_W = 0;
+      datalayer_battery->status.max_discharge_power_W = 0;
+    } else if (user_selected_use_estimated_charge_limits) {
+      datalayer_battery->status.max_charge_power_W = datalayer.battery.status.override_charge_power_W;
+      datalayer_battery->status.max_discharge_power_W = datalayer.battery.status.override_discharge_power_W;
+    } else {
+      datalayer_battery->status.max_charge_power_W =
+          (maximum_charge_power > 0) ? (maximum_charge_power * 10) : v2_max_chg_power_458_W;
+      datalayer_battery->status.max_discharge_power_W =
+          (max_discharge_power > 0) ? (max_discharge_power * 10) : 33000;
+    }
+
+    if (minimum_temperature != 0 || maximum_temperature != 0) {
+      datalayer_battery->status.temperature_min_dC = minimum_temperature;
+      datalayer_battery->status.temperature_max_dC = maximum_temperature;
+    } else if (v2_temp_min_9b > 200 && v2_temp_max_9b > 200) {
+      datalayer_battery->status.temperature_min_dC = ((int16_t)v2_temp_min_9b * 2) - 400;
+      datalayer_battery->status.temperature_max_dC = ((int16_t)v2_temp_max_9b * 2) - 400;
+    }
+
+    uint16_t min_c = 9999;
+    uint16_t max_c = 0;
+    for (uint8_t i = 0; i < 72; i++) {
+      uint16_t cv = datalayer_battery->status.cell_voltages_mV[i];
+      if (cv > 2000 && cv < 4500) {
+        if (cv < min_c) min_c = cv;
+        if (cv > max_c) max_c = cv;
+      }
+    }
+    if (min_c < 4500 && max_c > 2000) {
+      lowest_cell_voltage_mv = min_c;
+      highest_cell_voltage_mv = max_c;
+    }
+    datalayer_battery->status.cell_min_voltage_mV = lowest_cell_voltage_mv;
+    datalayer_battery->status.cell_max_voltage_mV = highest_cell_voltage_mv;
+
+    if (lead_acid_voltage < 11000) {
+      set_event(EVENT_12V_LOW, lead_acid_voltage, battery_index);
+    }
+    return;
+  }
+
+  // Spring v1 update_values
   if (soh_average != 10000 && soh_average != 0) {
     datalayer_battery->status.soh_pptt = soh_average * 50;
   } else {
@@ -58,7 +229,6 @@ void CmfaEvBattery::update_values() {
       (static_cast<double>(datalayer_battery->status.real_soc) / 10000) * datalayer_battery->info.total_capacity_Wh);
 
   if (operating_mode == 2) {
-    // Forbid inverter from charging or discharging while BMS is sleeping (without faulting inverter)
     charge_power_w = 0;
     discharge_power_w = 0;
     datalayer_battery->status.max_charge_power_W = 0;
@@ -117,15 +287,19 @@ static const char* decode_901f(uint8_t v) {
 
 String CmfaEvBattery::get_uds_info_html() {
   String content;
-  content.reserve(1400);
+  content.reserve(1800);
+
+  const char* pack_str = (detected_pack == PACK_V1)   ? "DACIA SPRING V1 (Saved in NVS - 11b UDS 0x79B)"
+                         : (detected_pack == PACK_V2) ? "DACIA SPRING V2 (Saved in NVS - 29b UDS 0x18DADBF1)"
+                                                      : "AUTO-DETECTING (Probing v1 & v2)...";
 
   String mode_str;
   if (s_pending_reboot) {
     mode_str = "WAKING BMS & REBOOTING EMULATOR...";
   } else if (operating_mode == 0) {
-    mode_str = "NORMAL DRIVE (0x43C=0x95)";
+    mode_str = (detected_pack == PACK_V2) ? "NORMAL DRIVE (0x083=6, 0x433=48 30)" : "NORMAL DRIVE (0x43C=0x95)";
   } else if (operating_mode == 1) {
-    mode_str = "WAKE BALANCE: IDLE (3D4=98 62)";
+    mode_str = (detected_pack == PACK_V2) ? "WAKE BALANCE: IDLE (0x083=0, 0x433=28 00)" : "WAKE BALANCE: IDLE (3D4=98 62)";
   } else {
     unsigned long sleep_elapsed_s = (millis() - sleep_seq_start_ms) / 1000;
     bool bms_silent = (millis() - last_bms_rx_ms) > 1500;
@@ -137,30 +311,46 @@ String CmfaEvBattery::get_uds_info_html() {
     }
   }
 
-  bool time_ready = (initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX);
   const char* reload_delay = (operating_mode == 2) ? "3500" : "200";
   uint32_t hrs = absolute_time_saved / 60;
   uint32_t mins = absolute_time_saved % 60;
 
   // clang-format off
-  content << "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
+  content << "<h4>Detected Pack: " << pack_str << "</h4>"
+             "<h4>Operating / Balance Mode: " << mode_str << "</h4>"
              "<h4>Balancing Switches (0x912B): " << active_balance_cells << " bits active [" << balance_hex_status << "]</h4>"
              "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#2e7d32;margin:4px'>Normal Drive Mode</button>"
              "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#1565c0;margin:4px'>Toggle Wake Balance (Idle)</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button></h4>"
-             "<h4>UDS State (0x901E): " << decode_901e(s_bms_state_901e) << " | Req (0x901F): " << decode_901f(s_req_can_901f) << "</h4>"
-             "<h4>SOC U (0x9002): " << (soc_u * 0.5f) << "% (raw: " << soc_u << ") | SOC Z (0x9001): " << (soc_z * 0.5f) << "% (raw: " << soc_z << ")</h4>"
-             "<h4>SOH Average (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
-             "<h4>Instant / CAN current: " << (((int32_t)instant_current_raw - 32767) * 250) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
-             "<h4>12V (0x9011): " << lead_acid_voltage << "mV | SumV (0x9006): " << ((average_voltage_of_cells * 125) / 16) << "mV</h4>"
-             "<h4>Highest / Lowest cell: #" << highest_cell_voltage_number << " / #" << lowest_cell_voltage_number << "</h4>"
-             "<h4>Max regen / dis / chg: " << (max_regen_power * 250) << "W / " << (max_discharge_power * 250) << "W / " << (maximum_charge_power * 250) << "W</h4>"
-             "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
-             "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
-             "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
-             "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m [" << hrs << "h " << mins << "m] (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
-             "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
-             "<h4>0x3D6 Broadcast Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : (time_ready ? "ACTIVE" : "WAIT_UDS")) << "</h4>";
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#6a1b9a;margin:4px'>Toggle Sleep Balance (NVROL Sleep)</button>"
+             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=3').then(()=>setTimeout(()=>location.reload(),400))\" style='background:#c62828;margin:4px'>Reset Auto-Detect</button></h4>";
+
+  if (detected_pack == PACK_V2) {
+    bool v2_time_ready = (initial_absolute_time_saved != UINT32_MAX || v2_vehicle_time_9261 != UINT32_MAX);
+    content << "<h4>0x051 Pack V: " << v2_pack_voltage_dV << " dV | 0x051/0x146 Current: " << v2_current_051_dA << " dA / " << v2_current_146_dA << " dA</h4>"
+               "<h4>0x459 Broadcast SoC: " << (v2_soc_459_pptt / 100.0f) << "% (" << v2_display_soc_bcd << "% BCD) | UDS USOC (0x9002): " << (soc_u / 100.0f) << "%</h4>"
+               "<h4>0x458/0x6D7 Broadcast SOH: " << (v2_soh_broadcast_pptt / 100.0f) << "% | UDS SOH (0x9003): " << (soh_average / 100.0f) << "%</h4>"
+               "<h4>0x2DD/0x45A Temp Min/Max (9b): " << v2_temp_min_9b << " / " << v2_temp_max_9b << " raw | UDS Temp avg/min/max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
+               "<h4>0x457 BMS Mode: 0x" << String(v2_mode_457, HEX) << " (4C=Wait, 5C=Drive, 1C=Chg) | 0x5F5 Status: 0x" << String(v2_contactor_5f5, HEX) << " | UDS Mode (0x9259): " << bms_state << "</h4>"
+               "<h4>UDS 100ms / EV2020 Current: " << (((int32_t)averaged_current_raw - 32640) * 31.25f) << "mA / " << v2_ev2020_current_mA << "mA</h4>"
+               "<h4>12V (0x9011): " << lead_acid_voltage << "mV | Highest / Lowest cell: #" << highest_cell_voltage_number << " (" << highest_cell_voltage_mv << "mV) / #" << lowest_cell_voltage_number << " (" << lowest_cell_voltage_mv << "mV)</h4>"
+               "<h4>Max regen / dis / chg: " << (max_regen_power * 10) << "W / " << (max_discharge_power * 10) << "W / " << ((maximum_charge_power > 0) ? (maximum_charge_power * 10) : v2_max_chg_power_458_W) << "W</h4>"
+               "<h4>Pack time (0x91C1): " << absolute_time_saved << "m [" << hrs << "h " << mins << "m] | Veh time (0x9261): " << (v2_vehicle_time_9261 == UINT32_MAX ? 0 : v2_vehicle_time_9261) << "m | 0x523/0x66A TX: " << (v2_time_ready ? "ACTIVE" : "WAIT_UDS") << "</h4>";
+  } else {
+    bool time_ready = (initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX);
+    content << "<h4>UDS State (0x901E): " << decode_901e(s_bms_state_901e) << " | Req (0x901F): " << decode_901f(s_req_can_901f) << "</h4>"
+               "<h4>SOC U (0x9002): " << (soc_u * 0.5f) << "% (raw: " << soc_u << ") | SOC Z (0x9001): " << (soc_z * 0.5f) << "% (raw: " << soc_z << ")</h4>"
+               "<h4>SOH Average (0x9003): " << (soh_average * 0.5f) << "% (" << (soh_average * 50) << "pptt)</h4>"
+               "<h4>Instant / CAN current: " << (((int32_t)instant_current_raw - 32767) * 250) << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
+               "<h4>12V (0x9011): " << lead_acid_voltage << "mV | SumV (0x9006): " << ((average_voltage_of_cells * 125) / 16) << "mV</h4>"
+               "<h4>Highest / Lowest cell: #" << highest_cell_voltage_number << " / #" << lowest_cell_voltage_number << "</h4>"
+               "<h4>Max regen / dis / chg: " << (max_regen_power * 250) << "W / " << (max_discharge_power * 250) << "W / " << (maximum_charge_power * 250) << "W</h4>"
+               "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
+               "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
+               "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
+               "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m [" << hrs << "h " << mins << "m] (was " << int32_t(initial_absolute_time_saved) << "m)</h4>"
+               "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
+               "<h4>0x3D6 Broadcast Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000) ? "SILENT" : (time_ready ? "ACTIVE" : "WAIT_UDS")) << "</h4>";
+  }
   // clang-format on
 
   return content;
@@ -168,11 +358,24 @@ String CmfaEvBattery::get_uds_info_html() {
 
 void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
   last_bms_rx_ms = millis();
+
+  if (rx_frame.ID == 0x7BB) {
+    if (detected_pack != PACK_V1) lock_pack_version(PACK_V1);
+  } else if (rx_frame.ID == 0x18DAF1DB) {
+    if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+    datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+    handle_incoming_uds_can_frame(rx_frame);
+    return;
+  }
+
   if (handle_incoming_uds_can_frame(rx_frame)) {
     return;
   }
+
   switch (rx_frame.ID) {
+    // Spring v1 Broadcast IDs
     case 0x127:
+      if (detected_pack != PACK_V1) lock_pack_version(PACK_V1);
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       rx_127_b0 = rx_frame.data.u8[0];
       s_has_rx_127 = true;
@@ -181,6 +384,7 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       pack_voltage = (((rx_frame.data.u8[6] & 0x03) << 8) | rx_frame.data.u8[7]);
       break;
     case 0x3D6:
+      if (detected_pack != PACK_V1) lock_pack_version(PACK_V1);
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       if (operating_mode != 2) {
         charge_power_w = rx_frame.data.u8[2] * 500;
@@ -192,6 +396,7 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       highest_cell_temperature = (rx_frame.data.u8[7] - 40);
       break;
     case 0x3D7:
+      if (detected_pack != PACK_V1) lock_pack_version(PACK_V1);
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       rx_3d7_b0 = rx_frame.data.u8[0];
       break;
@@ -205,6 +410,142 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
     case 0x5AB:
     case 0x5C8:
     case 0x5E1:
+      if (detected_pack != PACK_V1) lock_pack_version(PACK_V1);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      break;
+
+    // Spring v2 Broadcast IDs
+    case 0x051: {
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (v2_is_corrupt(rx_frame, 0xE4, 0)) {
+        datalayer_battery->status.CAN_error_counter++;
+        break;
+      }
+      v2_interlock_051 = (rx_frame.data.u8[5] << 8) | rx_frame.data.u8[6];
+      v2_pack_voltage_dV = ((rx_frame.data.u8[3] & 0x0F) << 8) | rx_frame.data.u8[4];
+      int16_t raw_curr_10b = ((rx_frame.data.u8[2] & 0x7F) << 3) | (rx_frame.data.u8[3] >> 5);
+      v2_current_051_dA = ((raw_curr_10b - 400) * 25) / 10;
+      if (!v2_current_valid) {
+        v2_current_146_dA = v2_current_051_dA;
+        v2_current_valid = true;
+      }
+      break;
+    }
+    case 0x146: {
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (v2_is_corrupt(rx_frame, 0x98, 0)) {
+        datalayer_battery->status.CAN_error_counter++;
+        break;
+      }
+      int32_t raw_curr_16b = (rx_frame.data.u8[6] << 8) | rx_frame.data.u8[7];
+      if (raw_curr_16b > 1000) {
+        v2_current_146_dA = ((raw_curr_16b - 32000) * 125) / 100;
+        v2_current_valid = true;
+      }
+      break;
+    }
+    case 0x1BC: {
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      uint16_t v_1bc = ((rx_frame.data.u8[3] << 8) | rx_frame.data.u8[4]) >> 3;
+      if (v2_pack_voltage_dV == 0 && v_1bc > 1500 && v_1bc < 3500) {
+        v2_pack_voltage_dV = v_1bc;
+      }
+      break;
+    }
+    case 0x2DD:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      v2_temp_max_9b = (rx_frame.data.u8[0] << 1) | (rx_frame.data.u8[1] >> 7);
+      v2_temp_min_9b = ((rx_frame.data.u8[1] & 0x7F) << 2) | (rx_frame.data.u8[2] >> 6);
+      break;
+    case 0x457:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (!v2_is_corrupt(rx_frame, 0xB2, 0)) {
+        v2_mode_457 = rx_frame.data.u8[3];
+      }
+      break;
+    case 0x458:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (!v2_is_corrupt(rx_frame, 0xF0, 0)) {
+        if (rx_frame.data.u8[4] > 0 && rx_frame.data.u8[4] <= 200) {
+          v2_soh_broadcast_pptt = rx_frame.data.u8[4] * 50;
+        }
+        v2_max_chg_power_458_W = rx_frame.data.u8[5] * 100;
+      } else {
+        datalayer_battery->status.CAN_error_counter++;
+      }
+      break;
+    case 0x459: {
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      uint16_t raw_soc_13b = ((rx_frame.data.u8[2] << 8) | rx_frame.data.u8[3]) >> 3;
+      if (raw_soc_13b <= 4200) {
+        v2_soc_459_pptt = (raw_soc_13b * 25) / 10;
+      }
+      v2_display_soc_bcd = ((rx_frame.data.u8[0] >> 4) * 10) + (rx_frame.data.u8[0] & 0x0F);
+      break;
+    }
+    case 0x45A:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      v2_temp_min_9b = ((rx_frame.data.u8[0] & 0x3F) << 3) | (rx_frame.data.u8[1] >> 5);
+      v2_temp_max_9b = ((rx_frame.data.u8[2] & 0x1F) << 4) | (rx_frame.data.u8[3] >> 4);
+      break;
+    case 0x5B7: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 0);  datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5C9: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 5);  datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5CB: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 10); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5CC: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 15); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5D6: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 20); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5D7: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 25); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5D9: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 30); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5EA: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 35); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5ED: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 40); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5F0: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 45); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5F1: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 50); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5F2: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 55); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5F4: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 60); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5F7: if (detected_pack != PACK_V2) lock_pack_version(PACK_V2); v2_decode_5_cells(rx_frame, 65); datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE; break;
+    case 0x5B5: {
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      uint16_t c70 = (rx_frame.data.u8[0] << 4) | (rx_frame.data.u8[1] >> 4);
+      uint16_t c71 = ((rx_frame.data.u8[1] & 0x0F) << 8) | rx_frame.data.u8[2];
+      if (c70 != 0x0FFF && c70 > 500 && c70 < 2500) datalayer_battery->status.cell_voltages_mV[70] = c70 + 2000;
+      if (c71 != 0x0FFF && c71 > 500 && c71 < 2500) datalayer_battery->status.cell_voltages_mV[71] = c71 + 2000;
+      break;
+    }
+    case 0x5F5:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      v2_contactor_5f5 = rx_frame.data.u8[2];
+      break;
+    case 0x6D7:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
+      datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
+      if (rx_frame.data.u8[1] > 0 && rx_frame.data.u8[1] <= 200) {
+        v2_soh_broadcast_pptt = rx_frame.data.u8[1] * 50;
+      }
+      break;
+    case 0x3AA:
+    case 0x387:
+    case 0x4AE:
+    case 0x4AF:
+    case 0x5A1:
+    case 0x5A5:
+    case 0x5AC:
+    case 0x5AD:
+    case 0x5B4:
+    case 0x5DC:
+    case 0x5E0:
+    case 0x612:
+    case 0x6B5:
+    case 0x6BE:
+      if (detected_pack != PACK_V2) lock_pack_version(PACK_V2);
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       break;
     default:
@@ -217,6 +558,9 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     case PID_POLL_SOCZ: soc_z = (uint16_t)value; break;
     case PID_POLL_USOC: soc_u = (uint16_t)value; break;
     case PID_POLL_SOH_AVERAGE: soh_average = (uint16_t)value; break;
+    case PID_POLL_PACK_VOLTAGE_CAN:
+      if (detected_pack == PACK_V2 && v2_pack_voltage_dV == 0) v2_pack_voltage_dV = (uint16_t)value;
+      break;
     case PID_POLL_AVERAGE_VOLTAGE_OF_CELLS: average_voltage_of_cells = value; break;
     case PID_POLL_HIGHEST_CELL_VOLTAGE: highest_cell_voltage_mv = (uint16_t)(value * 0.976563f); break;
     case PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE: highest_cell_voltage_number = data[0]; break;
@@ -224,15 +568,32 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     case PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE: lowest_cell_voltage_number = data[0]; break;
     case PID_POLL_INSTANT_CURRENT: instant_current_raw = value; break;
     case PID_POLL_100MS_CURRENT: averaged_current_raw = value; break;
+    case PID_POLL_EV2020_CURRENT: v2_ev2020_current_mA = (int32_t)value; break;
     case PID_POLL_MAX_REGEN: max_regen_power = (uint16_t)value; break;
     case PID_POLL_MAX_DISCHARGE_POWER: max_discharge_power = (uint16_t)value; break;
-    case PID_POLL_12V_BATTERY: lead_acid_voltage = (uint16_t)value; break;
-    case PID_POLL_AVERAGE_TEMPERATURE: average_temperature = (int16_t)(((int32_t)value - 40) * 10); break;
-    case PID_POLL_MIN_TEMPERATURE: minimum_temperature = (int16_t)(((int32_t)value - 40) * 10); break;
-    case PID_POLL_MAX_TEMPERATURE: maximum_temperature = (int16_t)(((int32_t)value - 40) * 10); break;
+    case PID_POLL_12V_BATTERY:
+      lead_acid_voltage = (detected_pack == PACK_V2) ? (uint16_t)((value * 1000) / 1024) : (uint16_t)value;
+      break;
+    case PID_POLL_AVERAGE_TEMPERATURE:
+      average_temperature = (detected_pack == PACK_V2 && length >= 2)
+                                ? (int16_t)((((int32_t)value * 10) / 16) - 400)
+                                : (int16_t)(((int32_t)value - 40) * 10);
+      break;
+    case PID_POLL_MIN_TEMPERATURE:
+      minimum_temperature = (detected_pack == PACK_V2 && length >= 2)
+                                ? (int16_t)((((int32_t)value * 10) / 16) - 400)
+                                : (int16_t)(((int32_t)value - 40) * 10);
+      break;
+    case PID_POLL_MAX_TEMPERATURE:
+      maximum_temperature = (detected_pack == PACK_V2 && length >= 2)
+                                ? (int16_t)((((int32_t)value * 10) / 16) - 400)
+                                : (int16_t)(((int32_t)value - 40) * 10);
+      break;
     case PID_POLL_MAX_CHARGE_POWER: maximum_charge_power = (uint16_t)value; break;
     case PID_POLL_END_OF_CHARGE_FLAG: end_of_charge = data[0]; break;
     case PID_POLL_INTERLOCK_FLAG: interlock_flag = data[0]; break;
+    case PID_POLL_BMS_STATE: bms_state = (uint8_t)value; break;
+    case PID_POLL_RELAY_STATUS: v2_relay_status_925c = (uint8_t)(value & 0x03); break;
     case PID_BMS_STATE_901E: s_bms_state_901e = (uint8_t)value; break;
     case PID_REQ_CAN_901F: s_req_can_901f = (uint8_t)value; break;
     case PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING: cumulative_energy_when_discharging = value; break;
@@ -258,6 +619,15 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
         absolute_time_saved = rx_min;
       } else if (absolute_time_saved == 0) {
         absolute_time_saved = 1;
+      }
+      break;
+    }
+    case PID_POLL_VEHICLE_TIME_SAVED: {
+      uint32_t rx_min = value & 0xFFFFFFu;
+      if (rx_min > 0) {
+        v2_vehicle_time_9261 = rx_min;
+      } else if (v2_vehicle_time_9261 == UINT32_MAX) {
+        v2_vehicle_time_9261 = (absolute_time_saved > 0) ? absolute_time_saved : 0x0BF900;
       }
       break;
     }
@@ -309,7 +679,16 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     }
   }
 
-  // Immediately prioritize reading 0x91CF and 0x91C1 before any other poll
+  if (detected_pack == PACK_V2) {
+    if (initial_absolute_time_saved == UINT32_MAX && pid != PID_POLL_ABSOLUTE_TIME_SAVED) {
+      return PID_POLL_ABSOLUTE_TIME_SAVED;
+    }
+    if (v2_vehicle_time_9261 == UINT32_MAX && pid != PID_POLL_VEHICLE_TIME_SAVED) {
+      return PID_POLL_VEHICLE_TIME_SAVED;
+    }
+    return 0;
+  }
+
   if (initial_pack_time_life == UINT32_MAX && pid != PID_POLL_PACK_TIME_LIFE) {
     return PID_POLL_PACK_TIME_LIFE;
   }
@@ -319,7 +698,165 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
   return (pid != PID_POLL_INSTANT_CURRENT) ? PID_POLL_INSTANT_CURRENT : 0;
 }
 
+void CmfaEvBattery::v2_transmit_can(unsigned long currentMillis) {
+  if (s_pending_reboot) {
+    if (currentMillis - previousMillis100ms >= 100) {
+      previousMillis100ms = currentMillis;
+      transmit_can_frame(&V2_466);
+      v2_counter_100ms = (v2_counter_100ms + 1) % 16;
+      V2_47A.data.u8[1] = (v2_counter_100ms << 4) | 0x04;
+      V2_47A.data.u8[2] = 0x5B; V2_47A.data.u8[3] = 0x01; V2_47A.data.u8[4] = 0x60;
+      V2_47A.data.u8[0] = v2_calculate_crc(V2_47A, 0x61, 0);
+      transmit_can_frame(&V2_47A);
+    }
+    if (currentMillis - s_reboot_req_ms >= 600) {
+      ESP.restart();
+    }
+    return;
+  }
+
+  if (boot_start_ms == 0) {
+    boot_start_ms = currentMillis;
+    last_minute_tick_ms = currentMillis;
+  }
+
+  bool v2_time_ready = (initial_absolute_time_saved != UINT32_MAX || v2_vehicle_time_9261 != UINT32_MAX);
+  uint32_t active_v2_min = (v2_vehicle_time_9261 != UINT32_MAX && v2_vehicle_time_9261 > 0)
+                               ? v2_vehicle_time_9261
+                               : ((absolute_time_saved > 0) ? absolute_time_saved : 0x0BF900);
+
+  if (currentMillis - last_minute_tick_ms >= 60000) {
+    last_minute_tick_ms += 60000;
+    if (operating_mode != 2 && v2_time_ready) {
+      if (v2_vehicle_time_9261 != UINT32_MAX) v2_vehicle_time_9261++;
+      if (absolute_time_saved != 0) absolute_time_saved++;
+    }
+  }
+
+  if (operating_mode == 2) {
+    unsigned long sleep_dt = currentMillis - sleep_seq_start_ms;
+    if (sleep_dt >= 5000) return;
+  }
+
+  if (currentMillis - previousMillis10ms >= INTERVAL_10_MS) {
+    previousMillis10ms = currentMillis;
+    counter_10ms = (counter_10ms + 1) % 16;
+
+    V2_05C.data.u8[1] = (counter_10ms << 4) | 0x05;
+    V2_05C.data.u8[0] = v2_calculate_crc(V2_05C, 0x18, 0);
+    transmit_can_frame(&V2_05C);
+
+    V2_07F.data.u8[1] = (counter_10ms << 4) | 0x04;
+    V2_07F.data.u8[0] = v2_calculate_crc(V2_07F, 0xD6, 0);
+    transmit_can_frame(&V2_07F);
+
+    uint8_t mode_083 = (operating_mode == 0) ? 0x06 : 0x00;
+    V2_083.data.u8[1] = (counter_10ms << 4) | mode_083;
+    V2_083.data.u8[0] = v2_calculate_crc(V2_083, 0x21, 0);
+    transmit_can_frame(&V2_083);
+
+    V2_084.data.u8[1] = (counter_10ms << 4) | 0x00;
+    V2_084.data.u8[0] = v2_calculate_crc(V2_084, 0xA1, 0);
+    transmit_can_frame(&V2_084);
+
+    V2_07E.data.u8[3] = (operating_mode == 0) ? 0x03 : 0x23;
+    V2_07E.data.u8[7] = (counter_10ms << 4) | 0x00;
+    V2_07E.data.u8[6] = v2_calculate_crc(V2_07E, 0x89, 6);
+    transmit_can_frame(&V2_07E);
+
+    transmit_can_frame(&V2_080);
+  }
+
+  if (currentMillis - previousMillis100ms >= 100) {
+    previousMillis100ms = currentMillis;
+    v2_counter_100ms = (v2_counter_100ms + 1) % 16;
+
+    if (operating_mode == 0) {
+      V2_433.data.u8[5] = 0x48; V2_433.data.u8[6] = 0x30;
+      V2_47A.data.u8[2] = 0x7B; V2_47A.data.u8[3] = 0x04; V2_47A.data.u8[4] = 0x60;
+      V2_256.data.u8[1] = (v2_counter_100ms << 4) | 0x05; V2_256.data.u8[5] = 0x28;
+      V2_430.data.u8[3] = 0x52; V2_430.data.u8[6] = 0xE4; V2_430.data.u8[7] = 0x0C;
+      V2_431.data.u8[3] = 0x08;
+      V2_432.data.u8[6] = 0x9A;
+    } else if (operating_mode == 1) {
+      V2_433.data.u8[5] = 0x28; V2_433.data.u8[6] = 0x00;
+      V2_47A.data.u8[2] = 0x5B; V2_47A.data.u8[3] = 0x01; V2_47A.data.u8[4] = 0x60;
+      V2_256.data.u8[1] = (v2_counter_100ms << 4) | 0x09; V2_256.data.u8[5] = 0x20;
+      V2_430.data.u8[3] = 0x49; V2_430.data.u8[6] = 0xE4; V2_430.data.u8[7] = 0x0C;
+      V2_431.data.u8[3] = 0x02;
+      V2_432.data.u8[6] = 0x98;
+    } else {
+      V2_433.data.u8[5] = 0x28; V2_433.data.u8[6] = 0x00;
+      V2_47A.data.u8[2] = 0x3B; V2_47A.data.u8[3] = 0x01; V2_47A.data.u8[4] = 0x20;
+      V2_256.data.u8[1] = (v2_counter_100ms << 4) | 0x09; V2_256.data.u8[5] = 0x20;
+      V2_430.data.u8[3] = 0x49; V2_430.data.u8[6] = 0xE0; V2_430.data.u8[7] = 0x04;
+      V2_431.data.u8[3] = 0x02;
+      V2_432.data.u8[6] = 0x98;
+    }
+
+    V2_433.data.u8[1] = (v2_counter_100ms << 4) | 0x00;
+    V2_433.data.u8[0] = v2_calculate_crc(V2_433, 0xA2, 0);
+    transmit_can_frame(&V2_433);
+
+    V2_47A.data.u8[1] = (v2_counter_100ms << 4) | 0x04;
+    V2_47A.data.u8[0] = v2_calculate_crc(V2_47A, 0x61, 0);
+    transmit_can_frame(&V2_47A);
+
+    V2_256.data.u8[0] = v2_calculate_crc(V2_256, 0xAE, 0);
+    transmit_can_frame(&V2_256);
+
+    V2_414.data.u8[1] = (v2_counter_100ms << 4) | 0x00;
+    V2_414.data.u8[0] = v2_calculate_crc(V2_414, 0x0D, 0);
+    transmit_can_frame(&V2_414);
+
+    V2_453.data.u8[1] = (v2_counter_100ms << 4) | 0x07;
+    V2_453.data.u8[0] = v2_calculate_crc(V2_453, 0xD3, 0);
+    transmit_can_frame(&V2_453);
+  }
+
+  if (operating_mode != 2 && (currentMillis - v2_prev_500ms >= 500)) {
+    v2_prev_500ms = currentMillis;
+    v2_counter_500ms = (v2_counter_500ms + 1) % 4;
+    V2_020.data.u8[0] = (v2_counter_500ms << 6);
+    transmit_can_frame(&V2_020);
+  }
+
+  if (currentMillis - v2_prev_1000ms >= 1000) {
+    v2_prev_1000ms = currentMillis;
+
+    if (operating_mode == 2) {
+      transmit_can_frame(&V2_466);
+    }
+
+    if (v2_time_ready) {
+      uint8_t t_hi = (active_v2_min >> 16) & 0xFF;
+      uint8_t t_md = (active_v2_min >> 8) & 0xFF;
+      uint8_t t_lo = active_v2_min & 0xFF;
+
+      V2_523.data.u8[0] = t_hi; V2_523.data.u8[1] = t_md; V2_523.data.u8[2] = t_lo;
+      transmit_can_frame(&V2_523);
+
+      V2_66A.data.u8[4] = t_hi; V2_66A.data.u8[5] = t_md; V2_66A.data.u8[6] = t_lo;
+      V2_66A.data.u8[7] = (operating_mode == 0) ? 0x87 : ((operating_mode == 1) ? 0x85 : 0x83);
+      transmit_can_frame(&V2_66A);
+    }
+
+    transmit_can_frame(&V2_430);
+    transmit_can_frame(&V2_431);
+    transmit_can_frame(&V2_432);
+  }
+
+  if (operating_mode != 2) {
+    transmit_uds_can(currentMillis);
+  }
+}
+
 void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
+  if (detected_pack == PACK_V2) {
+    v2_transmit_can(currentMillis);
+    return;
+  }
+
   if (s_pending_reboot) {
     if (currentMillis - previousMillis100ms >= 100) {
       previousMillis100ms = currentMillis;
@@ -340,7 +877,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
 
   bool time_dids_ready = (initial_pack_time_life != UINT32_MAX && initial_absolute_time_saved != UINT32_MAX);
 
-  // Only increment the minute counter when NOT in Sleep Mode (operating_mode != 2)!
   if (currentMillis - last_minute_tick_ms >= 60000) {
     last_minute_tick_ms += 60000;
     if (operating_mode != 2 && time_dids_ready && absolute_time_saved != 0) {
@@ -437,14 +973,33 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Wait until we have actually received at least one 0x127 frame (s_has_rx_127)
-  // so we never misinterpret the initial rx_127_b0=0 default on a warm BE reboot!
+  // Wait until we have received at least one 0x127 frame (s_has_rx_127)
   if (!s_has_rx_127) {
     if (currentMillis - previousMillis100ms >= 100) {
       previousMillis100ms = currentMillis;
+      // Always send v1 wake trio
       transmit_can_frame(&CMFA_1EA);
       transmit_can_frame(&CMFA_3D3);
       transmit_can_frame(&CMFA_59B);
+
+      // If pack version is still unknown, also send non-colliding v2 wake probe
+      if (detected_pack == PACK_UNKNOWN) {
+        v2_counter_100ms = (v2_counter_100ms + 1) % 16;
+        V2_47A.data.u8[1] = (v2_counter_100ms << 4) | 0x04;
+        V2_47A.data.u8[2] = 0x5B; V2_47A.data.u8[3] = 0x01; V2_47A.data.u8[4] = 0x60;
+        V2_47A.data.u8[0] = v2_calculate_crc(V2_47A, 0x61, 0);
+        transmit_can_frame(&V2_47A);
+
+        V2_433.data.u8[1] = (v2_counter_100ms << 4) | 0x00;
+        V2_433.data.u8[5] = 0x28; V2_433.data.u8[6] = 0x00;
+        V2_433.data.u8[0] = v2_calculate_crc(V2_433, 0xA2, 0);
+        transmit_can_frame(&V2_433);
+
+        if ((v2_counter_100ms % 5) == 0) {
+          transmit_can_frame(&V2_466);
+          transmit_can_frame(&V2_UDS_PROBE);
+        }
+      }
     }
     transmit_uds_can(currentMillis);
     return;
@@ -520,7 +1075,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_3D4.data.u8[6] = 0x80;
       CMFA_3D4.data.u8[7] = 0x64;
     } else if (operating_mode == 1) {
-      // WAKE BALANCE (Idle mode: switches 0x3D7 B0 to 0x2A with zero DTCs)
       unsigned long idle_dt = currentMillis - sleep_seq_start_ms;
       const uint8_t d134[8] = {0x97, 0x4E, 0xDC, 0x59, 0x81, 0x8C, 0x7C, 0x00};
       const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x57, 0xBC, 0x28, 0x3C};
@@ -549,7 +1103,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_3D4.data.u8[6] = (idle_dt < 900) ? 0x80 : 0x98;
       CMFA_3D4.data.u8[7] = (idle_dt < 700) ? 0x66 : 0x62;
     } else {
-      // NORMAL DRIVE STATE (dt >= 1500ms)
       const uint8_t d134[8] = {(uint8_t)((dt < 3600) ? 0x03 : 0x04), 0x10, 0x4C, 0x63, 0x62, 0x4C, 0x80, 0x00};
       const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5B, 0x68, 0x28, 0x3C};
       const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x50, 0x4F, 0x76, 0x10};
@@ -639,37 +1192,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
 }
 
 void CmfaEvBattery::setup(void) {
-  setup_uds(0x79B, 0x7BB);
-
-  static const uint16_t pid_scan_list[] = {
-      PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
-      PID_BMS_STATE_901E, PID_REQ_CAN_901F,
-      PID_POLL_SOH_AVERAGE, PID_POLL_AVERAGE_VOLTAGE_OF_CELLS, PID_POLL_HIGHEST_CELL_VOLTAGE,
-      PID_POLL_LOWEST_CELL_VOLTAGE, PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE, PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE,
-      PID_POLL_12V_BATTERY, PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING, PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING,
-      PID_POLL_SOCZ, PID_POLL_USOC, PID_POLL_INSTANT_CURRENT,
-      PID_POLL_AVERAGE_TEMPERATURE, PID_POLL_MIN_TEMPERATURE, PID_POLL_MAX_TEMPERATURE,
-      PID_POLL_MAX_REGEN, PID_POLL_MAX_DISCHARGE_POWER, PID_POLL_MAX_CHARGE_POWER,
-      PID_POLL_END_OF_CHARGE_FLAG, PID_POLL_INTERLOCK_FLAG,
-      PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
-      PID_BMS_STATE_901E, PID_REQ_CAN_901F,
-      PID_POLL_CELL_1, PID_POLL_CELL_2, PID_POLL_CELL_3, PID_POLL_CELL_4, PID_POLL_CELL_5, PID_POLL_CELL_6,
-      PID_POLL_CELL_7, PID_POLL_CELL_8, PID_POLL_CELL_9, PID_POLL_CELL_10, PID_POLL_CELL_11, PID_POLL_CELL_12,
-      PID_POLL_CELL_13, PID_POLL_CELL_14, PID_POLL_CELL_15, PID_POLL_CELL_16, PID_POLL_CELL_17, PID_POLL_CELL_18,
-      PID_POLL_CELL_19, PID_POLL_CELL_20, PID_POLL_CELL_21, PID_POLL_CELL_22, PID_POLL_CELL_23, PID_POLL_CELL_24,
-      PID_POLL_CELL_25, PID_POLL_CELL_26, PID_POLL_CELL_27, PID_POLL_CELL_28, PID_POLL_CELL_29, PID_POLL_CELL_30,
-      PID_POLL_CELL_31, PID_POLL_CELL_32, PID_POLL_CELL_33, PID_POLL_CELL_34, PID_POLL_CELL_35, PID_POLL_CELL_36,
-      PID_POLL_CELL_37, PID_POLL_CELL_38, PID_POLL_CELL_39, PID_POLL_CELL_40, PID_POLL_CELL_41, PID_POLL_CELL_42,
-      PID_POLL_CELL_43, PID_POLL_CELL_44, PID_POLL_CELL_45, PID_POLL_CELL_46, PID_POLL_CELL_47, PID_POLL_CELL_48,
-      PID_POLL_CELL_49, PID_POLL_CELL_50, PID_POLL_CELL_51, PID_POLL_CELL_52, PID_POLL_CELL_53, PID_POLL_CELL_54,
-      PID_POLL_CELL_55, PID_POLL_CELL_56, PID_POLL_CELL_57, PID_POLL_CELL_58, PID_POLL_CELL_59, PID_POLL_CELL_60,
-      PID_POLL_CELL_61, PID_POLL_CELL_62, PID_POLL_CELL_63, PID_POLL_CELL_64, PID_POLL_CELL_65, PID_POLL_CELL_66,
-      PID_POLL_CELL_67, PID_POLL_CELL_68, PID_POLL_CELL_69, PID_POLL_CELL_70, PID_POLL_CELL_71, PID_POLL_CELL_72,
-  };
-  set_pid_scan_list(pid_scan_list, sizeof(pid_scan_list) / sizeof(pid_scan_list[0]));
-
-  strncpy(datalayer.system.info.battery_protocol, Name, 63);
-  datalayer.system.info.battery_protocol[63] = '\0';
   datalayer.system.status.battery_allows_contactor_closing = true;
   datalayer_battery->info.number_of_cells = 72;
   datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_DV;
@@ -677,4 +1199,18 @@ void CmfaEvBattery::setup(void) {
   datalayer_battery->info.max_cell_voltage_mV = MAX_CELL_VOLTAGE_MV;
   datalayer_battery->info.min_cell_voltage_mV = MIN_CELL_VOLTAGE_MV;
   datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
+
+  // Check if pack version was already auto-detected and saved in NVS
+  uint8_t saved_ver = 0;
+  Preferences prefs;
+  if (prefs.begin("bat-emulator", true)) {
+    saved_ver = prefs.getUChar("SPRING_VER", 0);
+    prefs.end();
+  }
+
+  if (saved_ver == PACK_V1 || saved_ver == PACK_V2) {
+    lock_pack_version(static_cast<PackVersion>(saved_ver));
+  } else {
+    lock_pack_version(PACK_UNKNOWN);
+  }
 }
