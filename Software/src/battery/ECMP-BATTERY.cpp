@@ -4,6 +4,9 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
+// Keep commented out on LilyGO T-2CAN to avoid overflowing the ESP32-S3 hardware TX buffer!
+//#define SEND_EXTRA_10MS_MCU_FRAMES
+
 // Store up to 16 unique live JDD fault codes broadcast from BMS on 0x774
 static constexpr uint8_t MAX_JDD_DTCS = 16;
 static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
@@ -686,7 +689,7 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
   static bool was_closed = false;
-  static uint16_t slice_5ms = 0;  // 0..599 (3000ms super-cycle: exact for 10/20/30/40/50/100/500/1000ms)
+  static uint16_t slice_5ms = 0;  // 0..599 (3000ms super-cycle)
   static uint8_t sec_counter = 0;
   static uint8_t counter_3e2_div = 0;
   static uint8_t counter_3e2_val = 1;
@@ -907,7 +910,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Complete 5 ms Micro-Slice Scheduler — ALL 43 Car-TX frames
+  // Proven Lightweight 5 ms Micro-Slice Scheduler (MAX 3-4 frames per 5ms tick!)
   if (currentMillis - previousMillis10 >= 5) {
     previousMillis10 = currentMillis;
     slice_5ms = (slice_5ms + 1) % 600;
@@ -916,37 +919,40 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     if ((slice_5ms & 1) == 0) {
       counter_10ms = (counter_10ms + 1) & 0x0F;
       if (hv_bus_active) {
-        TX_146.data = {0x00, 0x43, 0xAF, 0x24, 0x3A, 0xF2, 0xBC, 0x80};
         TX_186.data = {0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x43, 0x80};
-        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x44, 0xAD, 0x13, 0x81};
         TX_1F8.data = {0x00, 0x00, 0xA0, 0x14, 0x7F, 0xFC, 0x01, 0x00};
       } else if (cmd_state == CMD_PRECHARGE_REQ && (CONTACTORS_STATE >= 1 || (currentMillis - state_entered_ms) >= 80)) {
-        TX_146.data = {0x00, 0x00, 0x3B, 0xC0, 0x03, 0xBC, 0xBC, 0x80};
         TX_186.data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43, 0x80};
-        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
         TX_1F8.data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00};
       } else {
-        TX_146.data = {0x00, 0x00, 0x3B, 0xE0, 0x03, 0xBE, 0xBC, 0x80};
         TX_186.data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
         TX_1F8.data = {0x00, 0xA2, 0x94, 0x50, 0x7F, 0xFC, 0x01, 0x00};
       }
       apply_psa_checksum(TX_1F8, 0, counter_10ms, false);
       apply_psa_checksum(TX_186, 0, counter_10ms, false);
-      apply_psa_checksum(TX_1B8, 0, counter_10ms, false);
-      apply_psa_checksum(TX_046, 0, counter_10ms, true);
       transmit_can_frame(&TX_1F8);
       transmit_can_frame(&TX_186);
+
+#ifdef SEND_EXTRA_10MS_MCU_FRAMES
+      if (hv_bus_active) {
+        TX_146.data = {0x00, 0x43, 0xAF, 0x24, 0x3A, 0xF2, 0xBC, 0x80};
+        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x44, 0xAD, 0x13, 0x81};
+      } else {
+        TX_146.data = {0x00, 0x00, 0x3B, 0xE0, 0x03, 0xBE, 0xBC, 0x80};
+        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
+      }
+      apply_psa_checksum(TX_1B8, 0, counter_10ms, false);
+      apply_psa_checksum(TX_046, 0, counter_10ms, true);
       transmit_can_frame(&TX_146);
       transmit_can_frame(&TX_1B8);
       transmit_can_frame(&TX_046);
-
       if ((slice_5ms % 6) == 0) {
         counter_30ms = (counter_30ms + 1) & 0x0F;
         TX_421.data.u8[5] = hv_bus_active ? 0x3D : 0x3C;
         apply_psa_checksum(TX_421, 0, counter_30ms, false);
         transmit_can_frame(&TX_421);
       }
+#endif
 
       if ((slice_5ms % 4) == 2) {
         counter_20ms = (counter_20ms + 1) & 0x0F;
@@ -973,6 +979,10 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         transmit_can_frame(&TX_428);
       }
     } else {
+      apply_psa_checksum(TX_17B, 7, counter_10ms, true);
+      transmit_can_frame(&TX_17B);
+
+#ifdef SEND_EXTRA_10MS_MCU_FRAMES
       if (hv_bus_active) {
         TX_1D8.data = {0x00, 0x00, 0x22, 0x01, 0x88, 0x04, 0x27, 0x10};
         TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x05, 0x39, 0x2C, 0x00};
@@ -980,16 +990,15 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         TX_1D8.data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10};
         TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
       }
-      apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       apply_psa_checksum(TX_1D8, 0, counter_10ms, false);
       apply_psa_checksum(TX_238, 0, counter_10ms, false);
       apply_psa_checksum(TX_2C6, 0, counter_10ms, false);
       apply_psa_checksum(TX_0ED, 2, counter_10ms, true);
-      transmit_can_frame(&TX_17B);
       transmit_can_frame(&TX_1D8);
       transmit_can_frame(&TX_238);
       transmit_can_frame(&TX_2C6);
       transmit_can_frame(&TX_0ED);
+#endif
 
       if ((slice_5ms % 10) == 5) {
         if (cmd_state == CMD_IDLE) {
