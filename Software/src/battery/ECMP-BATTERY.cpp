@@ -4,9 +4,6 @@
 #include "../datalayer/datalayer_extended.h"
 #include "../devboard/utils/events.h"
 
-// Keep commented out on LilyGO T-2CAN to avoid overflowing the ESP32-S3 hardware TX buffer!
-//#define SEND_EXTRA_10MS_MCU_FRAMES
-
 // Store up to 16 unique live JDD fault codes broadcast from BMS on 0x774
 static constexpr uint8_t MAX_JDD_DTCS = 16;
 static uint32_t jdd_dtcs[MAX_JDD_DTCS] = {0};
@@ -688,11 +685,8 @@ uint16_t EcmpBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* da
 
 void EcmpBattery::transmit_can(unsigned long currentMillis) {
   static bool auto_weld_reset_done = false;
-  static bool was_closed = false;
-  static uint16_t slice_5ms = 0;  // 0..599 (3000ms super-cycle)
+  static uint8_t slice_5ms = 0;  // 0..199 (1000ms cycle — exact match to working 247ce62!)
   static uint8_t sec_counter = 0;
-  static uint8_t counter_3e2_div = 0;
-  static uint8_t counter_3e2_val = 1;
   static unsigned long first_rx_ms = 0;
 
   if (datalayer_battery->status.CAN_battery_still_alive == 0) {
@@ -728,7 +722,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
 
   if (want_open) {
     if (cmd_state != CMD_IDLE) {
-      was_closed = (cmd_state == CMD_CLOSED_HOLD || cmd_state == CMD_PRECHARGE_REQ);
       cmd_state = CMD_IDLE;
       state_entered_ms = currentMillis;
       closed_confirmed_ms = 0;
@@ -736,7 +729,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   } else {
     if (state_entered_ms == 0) {
       state_entered_ms = currentMillis;
-      was_closed = false;
     }
     unsigned long elapsed = currentMillis - state_entered_ms;
     switch (cmd_state) {
@@ -744,7 +736,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         closed_confirmed_ms = 0;
         if (elapsed >= 3000 && datalayer_battery->status.CAN_battery_still_alive > 0 &&
             HV_BATT_REAL_VOLT_HD < 200 && HV_BATT_COP_VOLTAGE < 200) {
-          was_closed = false;
           cmd_state = CMD_WAKE_EDGE;
           state_entered_ms = currentMillis;
         }
@@ -769,7 +760,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         } else {
           closed_confirmed_ms = 0;
           if (elapsed >= 3000) {
-            was_closed = true;
             cmd_state = CMD_IDLE;
             state_entered_ms = currentMillis;
           }
@@ -779,7 +769,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       case CMD_CLOSED_HOLD:
         if (CONTACTORS_STATE == 0) {
           if (elapsed >= 500) {
-            was_closed = true;
             cmd_state = CMD_IDLE;
             state_entered_ms = currentMillis;
           }
@@ -791,7 +780,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
   }
 
   bool hv_bus_active = (cmd_state == CMD_CLOSED_HOLD) || (HV_BATT_REAL_VOLT_HD > 200);
-  bool shutdown_pulse = (cmd_state == CMD_IDLE) && was_closed && ((currentMillis - state_entered_ms) < 250);
 
   if (!reset_active) {
     transmit_uds_can(currentMillis);
@@ -910,11 +898,10 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // Proven Lightweight 5 ms Micro-Slice Scheduler (MAX 3-4 frames per 5ms tick!)
+  // Exact working 247ce62 5 ms Micro-Slice Scheduler (max 3-4 frames per 5ms tick!)
   if (currentMillis - previousMillis10 >= 5) {
     previousMillis10 = currentMillis;
-    slice_5ms = (slice_5ms + 1) % 600;
-    uint16_t slot1000 = slice_5ms % 200;
+    slice_5ms = (slice_5ms + 1) % 200;
 
     if ((slice_5ms & 1) == 0) {
       counter_10ms = (counter_10ms + 1) & 0x0F;
@@ -933,27 +920,6 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       transmit_can_frame(&TX_1F8);
       transmit_can_frame(&TX_186);
 
-#ifdef SEND_EXTRA_10MS_MCU_FRAMES
-      if (hv_bus_active) {
-        TX_146.data = {0x00, 0x43, 0xAF, 0x24, 0x3A, 0xF2, 0xBC, 0x80};
-        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x44, 0xAD, 0x13, 0x81};
-      } else {
-        TX_146.data = {0x00, 0x00, 0x3B, 0xE0, 0x03, 0xBE, 0xBC, 0x80};
-        TX_1B8.data = {0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x01};
-      }
-      apply_psa_checksum(TX_1B8, 0, counter_10ms, false);
-      apply_psa_checksum(TX_046, 0, counter_10ms, true);
-      transmit_can_frame(&TX_146);
-      transmit_can_frame(&TX_1B8);
-      transmit_can_frame(&TX_046);
-      if ((slice_5ms % 6) == 0) {
-        counter_30ms = (counter_30ms + 1) & 0x0F;
-        TX_421.data.u8[5] = hv_bus_active ? 0x3D : 0x3C;
-        apply_psa_checksum(TX_421, 0, counter_30ms, false);
-        transmit_can_frame(&TX_421);
-      }
-#endif
-
       if ((slice_5ms % 4) == 2) {
         counter_20ms = (counter_20ms + 1) & 0x0F;
         apply_psa_checksum(TX_12D, 0, counter_20ms, true);
@@ -962,11 +928,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       } else if ((slice_5ms % 8) == 0) {
         counter_40ms = (counter_40ms + 1) & 0x0F;
         if (cmd_state == CMD_IDLE) {
-          if (shutdown_pulse) {
-            TX_342.data = {0x00, 0x00, 0x81, 0x28, 0x00, 0x00, 0x00, 0x80};
-          } else {
-            TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
-          }
+          TX_342.data = {0x00, 0x00, 0x01, 0x28, 0x00, 0x00, 0x00, 0x80};
         } else if (cmd_state == CMD_WAKE_EDGE || cmd_state == CMD_PRECHARGE_REQ) {
           TX_342.data = {0x00, 0x00, 0x41, 0x28, 0x00, 0x00, 0x00, 0x80};
         } else {
@@ -982,31 +944,9 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
       apply_psa_checksum(TX_17B, 7, counter_10ms, true);
       transmit_can_frame(&TX_17B);
 
-#ifdef SEND_EXTRA_10MS_MCU_FRAMES
-      if (hv_bus_active) {
-        TX_1D8.data = {0x00, 0x00, 0x22, 0x01, 0x88, 0x04, 0x27, 0x10};
-        TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x05, 0x39, 0x2C, 0x00};
-      } else {
-        TX_1D8.data = {0x00, 0x00, 0x27, 0x10, 0x9C, 0x40, 0x27, 0x10};
-        TX_2C6.data = {0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x54, 0x00};
-      }
-      apply_psa_checksum(TX_1D8, 0, counter_10ms, false);
-      apply_psa_checksum(TX_238, 0, counter_10ms, false);
-      apply_psa_checksum(TX_2C6, 0, counter_10ms, false);
-      apply_psa_checksum(TX_0ED, 2, counter_10ms, true);
-      transmit_can_frame(&TX_1D8);
-      transmit_can_frame(&TX_238);
-      transmit_can_frame(&TX_2C6);
-      transmit_can_frame(&TX_0ED);
-#endif
-
       if ((slice_5ms % 10) == 5) {
         if (cmd_state == CMD_IDLE) {
-          if (shutdown_pulse) {
-            TX_27A.data = {0x4F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-          } else {
-            TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
-          }
+          TX_27A.data = {0x4E, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
         } else if (cmd_state == CMD_WAKE_EDGE) {
           if ((currentMillis - state_entered_ms) < 75) {
             TX_27A.data = {0x8E, 0x14, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
@@ -1021,7 +961,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
         transmit_can_frame(&TX_27A);
       }
 
-      uint8_t odd_slot = (slot1000 / 2) % 10;
+      uint8_t odd_slot = (slice_5ms / 2) % 10;
       switch (odd_slot) {
         case 0:
           counter_100ms = (counter_100ms + 1) & 0x0F;
@@ -1087,11 +1027,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_31E);
           break;
         case 7:
-          if (++counter_3e2_div >= 3) {
-            counter_3e2_div = 0;
-            counter_3e2_val++;
-          }
-          TX_3E2.data.u8[4] = counter_3e2_val;
+          TX_3E2.data.u8[4] = (cmd_state == CMD_IDLE) ? 0x01 : 0x24;
           transmit_can_frame(&TX_3E2);
           transmit_can_frame(&TX_482);
           break;
@@ -1108,22 +1044,22 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
           transmit_can_frame(&TX_586);
           break;
         case 9:
-          if (slot1000 == 19 || slot1000 == 119) {
+          if (slice_5ms == 19 || slice_5ms == 119) {
             counter_500ms = (counter_500ms + 1) & 0x0F;
             apply_psa_checksum(TX_531, 0, counter_500ms, false);
             transmit_can_frame(&TX_531);
             transmit_can_frame(&TX_0AE);
-          } else if (slot1000 == 59) {
+          } else if (slice_5ms == 59) {
             counter_1000ms = (counter_1000ms + 1) & 0x0F;
             TX_402.data.u8[4] = 0xE6;
             TX_402.data.u8[6] = (cmd_state == CMD_CLOSED_HOLD) ? 0x22 : 0x00;
             transmit_can_frame(&TX_402);
             transmit_can_frame(&TX_551);
-          } else if (slot1000 == 99) {
+          } else if (slice_5ms == 99) {
             apply_psa_checksum(TX_5A6, 3, counter_1000ms, false);
             transmit_can_frame(&TX_591);
             transmit_can_frame(&TX_5A6);
-          } else if (slot1000 == 159) {
+          } else if (slice_5ms == 159) {
             ticks_552 += 10;
             TX_552.data.u8[0] = (ticks_552 >> 24) & 0xFF;
             TX_552.data.u8[1] = (ticks_552 >> 16) & 0xFF;
@@ -1131,7 +1067,7 @@ void EcmpBattery::transmit_can(unsigned long currentMillis) {
             TX_552.data.u8[3] = ticks_552 & 0xFF;
             transmit_can_frame(&TX_552);
             transmit_can_frame(&TX_5C6);
-          } else if (slot1000 == 199) {
+          } else if (slice_5ms == 199) {
             transmit_can_frame(&TX_786);
             if (++sec_counter >= 5) {
               sec_counter = 0;
