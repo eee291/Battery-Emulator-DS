@@ -1136,4 +1136,108 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       const uint8_t d261[8] = {0xAA, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x10};
       const uint8_t d262[8] = {0x00, 0x31, 0x00, 0x01, 0x00, 0x4F, 0x00, 0x21};
       const uint8_t d3d3[8] = {0x47, 0x1E, 0x00, 0x01, 0xB2, 0x80, 0x5D, 0xD2};
-      const uint8_t d42b[7] = {0x
+      const uint8_t d42b[7] = {0x6B, 0x00, 0x2A, (uint8_t)((dt < 3000) ? 0x92 : 0xB2), 0x1A, 0x00, 0x00};
+      const uint8_t d442[6] = {0x5A, 0x00, 0x29, 0x00, 0x6A, 0x10};
+      memcpy(CMFA_134.data.u8, d134, 8);
+      memcpy(CMFA_231.data.u8, d231, 8);
+      memcpy(CMFA_251.data.u8, d251, 8);
+      memcpy(CMFA_261.data.u8, d261, 8);
+      memcpy(CMFA_262.data.u8, d262, 8);
+      memcpy(CMFA_3D3.data.u8, d3d3, 8);
+      memcpy(CMFA_42B.data.u8, d42b, 7);
+      memcpy(CMFA_442.data.u8, d442, 6);
+      CMFA_511.data.u8[0] = 0x04;
+      CMFA_3D5.data.u8[3] = 0x40;
+      CMFA_3D5.data.u8[5] = 0x00;
+      CMFA_3D5.data.u8[6] = 0x00;
+      CMFA_431.data.u8[0] = 0x9C;
+      CMFA_431.data.u8[1] = 0x40;
+      CMFA_3D4.data.u8[6] = 0x80;
+      CMFA_3D4.data.u8[7] = 0x64;
+    }
+
+    CMFA_3D4.data.u8[0] = (pack_time_life >> 16) & 0xFF;
+    CMFA_3D4.data.u8[1] = (pack_time_life >> 8) & 0xFF;
+    CMFA_3D4.data.u8[2] = pack_time_life & 0xFF;
+    CMFA_3D4.data.u8[3] = (absolute_time_saved >> 16) & 0xFF;
+    CMFA_3D4.data.u8[4] = (absolute_time_saved >> 8) & 0xFF;
+    CMFA_3D4.data.u8[5] = absolute_time_saved & 0xFF;
+
+    if (operating_mode == 1) {
+      CMFA_135.data.u8[1] = (content_135[counter_10ms] & 0xF0) | 0x09;
+      CMFA_125.data.u8[6] = 0x5A;
+    } else {
+      CMFA_135.data.u8[1] = content_135[counter_10ms];
+      CMFA_125.data.u8[6] = 0x8A;
+    }
+    CMFA_125.data.u8[3] = content_125[counter_10ms];
+    counter_10ms = (counter_10ms + 1) % 16;
+
+    transmit_can_frame(&CMFA_135);
+    transmit_can_frame(&CMFA_134);
+    transmit_can_frame(&CMFA_125);
+    transmit_can_frame(&CMFA_1EA);
+    transmit_can_frame(&CMFA_231);
+    transmit_can_frame(&CMFA_240);
+    transmit_can_frame(&CMFA_251);
+    transmit_can_frame(&CMFA_261);
+    transmit_can_frame(&CMFA_262);
+
+    switch (subslot_100ms) {
+      case 0: transmit_can_frame(&CMFA_431); break;
+      case 1: transmit_can_frame(&CMFA_42B); break;
+      case 2: transmit_can_frame(&CMFA_3D3); break;
+      case 3:
+        if (time_dids_ready) transmit_can_frame(&CMFA_3D4);
+        break;
+      case 4:
+        CMFA_443.data.u8[1] = (uint8_t)((counter_100ms_443 << 2) | 0x01);
+        counter_100ms_443 = (counter_100ms_443 + 5) & 0x0F;
+        transmit_can_frame(&CMFA_443);
+        transmit_can_frame(&CMFA_442);
+        break;
+      case 5:
+        transmit_can_frame(&CMFA_59B);
+        transmit_can_frame(&CMFA_3D5);
+        break;
+      case 6:
+        transmit_can_frame(&CMFA_511);
+        if (operating_mode == 1) transmit_can_frame(&CMFA_500);
+        break;
+      case 7:
+        if (tick_100ms_count % 10 == 0) transmit_can_frame(&CMFA_69F);
+        break;
+      case 8:
+        if (tick_100ms_count % 30 == 0) transmit_can_frame(&CMFA_5D5);
+        break;
+      case 9: tick_100ms_count++; break;
+    }
+    subslot_100ms = (subslot_100ms + 1) % 10;
+  }
+
+  transmit_uds_can(currentMillis);
+}
+
+void CmfaEvBattery::setup(void) {
+  datalayer.system.status.battery_allows_contactor_closing = true;
+  datalayer_battery->info.number_of_cells = 72;
+  datalayer_battery->info.max_design_voltage_dV = MAX_PACK_VOLTAGE_DV;
+  datalayer_battery->info.min_design_voltage_dV = MIN_PACK_VOLTAGE_DV;
+  datalayer_battery->info.max_cell_voltage_mV = MAX_CELL_VOLTAGE_MV;
+  datalayer_battery->info.min_cell_voltage_mV = MIN_CELL_VOLTAGE_MV;
+  datalayer_battery->info.max_cell_voltage_deviation_mV = MAX_CELL_DEVIATION_MV;
+
+  // Check if pack version was already auto-detected and saved in NVS
+  uint8_t saved_ver = 0;
+  Preferences prefs;
+  if (prefs.begin("bat-emulator", true)) {
+    saved_ver = prefs.getUChar("SPRING_VER", 0);
+    prefs.end();
+  }
+
+  if (saved_ver == PACK_V1 || saved_ver == PACK_V2) {
+    lock_pack_version(static_cast<PackVersion>(saved_ver));
+  } else {
+    lock_pack_version(PACK_UNKNOWN);
+  }
+}
