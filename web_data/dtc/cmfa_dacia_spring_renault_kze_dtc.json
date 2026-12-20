@@ -1,30 +1,186 @@
 [
   {
+    "dtc": "P1B0016",
+    "l_dsc": "Auxiliary 12V battery voltage below threshold"
+  },
+  {
+    "dtc": "P1B0017",
+    "l_dsc": "Auxiliary 12V battery voltage above threshold"
+  },
+  {
+    "dtc": "P1B0113",
+    "l_dsc": "Cell voltage sampling open circuit"
+  },
+  {
+    "dtc": "P1B0116",
+    "l_dsc": "Battery cell undervoltage LV1"
+  },
+  {
+    "dtc": "P1B0117",
+    "l_dsc": "Battery cell overvoltage LV2"
+  },
+  {
+    "dtc": "P1B0121",
+    "l_dsc": "Battery cell undervoltage LV2"
+  },
+  {
+    "dtc": "P1B01F1",
+    "l_dsc": "Battery cell overvoltage LV3 (Critical)"
+  },
+  {
+    "dtc": "P1B0262",
+    "l_dsc": "High SOC discrepancy between cells"
+  },
+  {
     "dtc": "P1B0301",
-    "l_dsc": "Unknown, does not affect operation"
+    "l_dsc": "General electrical fault (does not affect operation)"
+  },
+  {
+    "dtc": "P1B0415",
+    "l_dsc": "Thermistor failure (short to battery or open)"
+  },
+  {
+    "dtc": "P1B0513",
+    "l_dsc": "Charging circuit open (triggered in SlowChg mode)"
+  },
+  {
+    "dtc": "P1B0D41",
+    "l_dsc": "Internal memory RAM/ROM checksum failure"
+  },
+  {
+    "dtc": "P1B1202",
+    "l_dsc": "AFE communication error between MC33664 and MCU"
+  },
+  {
+    "dtc": "P1B1208",
+    "l_dsc": "AFE daisy chain communication error (MC33664 - MC33771)"
+  },
+  {
+    "dtc": "P1B1238",
+    "l_dsc": "AFE MC33771 internal clock error"
+  },
+  {
+    "dtc": "P1B1241",
+    "l_dsc": "AFE MC33771 checksum failure"
+  },
+  {
+    "dtc": "P1B1249",
+    "l_dsc": "AFE MC33771 internal electronic failure"
+  },
+  {
+    "dtc": "P1B1641",
+    "l_dsc": "Main CPU EEPROM failure"
+  },
+  {
+    "dtc": "P1B1698",
+    "l_dsc": "Main CPU over temperature"
+  },
+  {
+    "dtc": "P1B16F4",
+    "l_dsc": "Main CPU under temperature"
+  },
+  {
+    "dtc": "P1B1811",
+    "l_dsc": "MSD interlock open circuit or short to ground"
+  },
+  {
+    "dtc": "P1B1812",
+    "l_dsc": "MSD interlock output short to battery (+)"
+  },
+  {
+    "dtc": "P1B1815",
+    "l_dsc": "MSD interlock input short to battery (+)"
   },
   {
     "dtc": "P1B1911",
-    "l_dsc": "x"
+    "l_dsc": "HV+ connector interlock open circuit or short to ground"
+  },
+  {
+    "dtc": "P1B1912",
+    "l_dsc": "HV+ connector interlock output short to battery (+)"
+  },
+  {
+    "dtc": "P1B1915",
+    "l_dsc": "HV+ connector interlock input short to battery (+)"
   },
   {
     "dtc": "P1B1A11",
-    "l_dsc": "x"
+    "l_dsc": "HV- connector interlock open circuit or short to ground"
+  },
+  {
+    "dtc": "P1B1A12",
+    "l_dsc": "HV- connector interlock output short to battery (+)"
+  },
+  {
+    "dtc": "P1B1A15",
+    "l_dsc": "HV- connector interlock input short to battery (+)"
+  },
+  {
+    "dtc": "P1B1D98",
+    "l_dsc": "Battery pack high temperature failure in charge mode LV3"
   },
   {
     "dtc": "P1B1E1C",
-    "l_dsc": "Unknown, does not affect operation"
+    "l_dsc": "Circuit voltage out of range (does not affect operation)"
   },
   {
-    "dtc": "P1B0016",
-    "l_dsc": "Unknown, does not affect operation"
+    "dtc": "P1B2004",
+    "l_dsc": "Isolation resistance (IR) measurement system failure"
   },
   {
-    "dtc": "U214387",
-    "l_dsc": "CAN communication fault"
+    "dtc": "P1B2C19",
+    "l_dsc": "Battery pack discharge over-current fault LV1"
+  },
+  {
+    "dtc": "P1B2C1D",
+    "l_dsc": "Battery pack discharge over-current fault LV2"
+  },
+  {
+    "dtc": "P1B2D98",
+    "l_dsc": "Battery pack high temperature failure in discharge mode LV3"
+  },
+  {
+    "dtc": "P1B3D19",
+    "l_dsc": "Regenerated (charge) over-current fault"
+  },
+  {
+    "dtc": "P1B4D98",
+    "l_dsc": "Battery temperature alert (BMS_TiAlert)"
+  },
+  {
+    "dtc": "P1B5113",
+    "l_dsc": "Battery current sensor open circuit fault"
+  },
+  {
+    "dtc": "P1B5713",
+    "l_dsc": "Battery balancing circuit failure (balance sample line open)"
+  },
+  {
+    "dtc": "P1B5792",
+    "l_dsc": "Cell balancing does not operate as intended"
+  },
+  {
+    "dtc": "P1B5D11",
+    "l_dsc": "DC charge port temperature circuit short to ground"
+  },
+  {
+    "dtc": "P1B5D13",
+    "l_dsc": "DC charge port temperature circuit open"
+  },
+  {
+    "dtc": "P1B5D1C",
+    "l_dsc": "DC charger output voltage inconsistent"
+  },
+  {
+    "dtc": "P1B5D98",
+    "l_dsc": "DC charge port high temperature"
   },
   {
     "dtc": "U214381",
-    "l_dsc": "CAN communication fault"
+    "l_dsc": "CAN EVC invalid value received on 0x3D4 OperatingType"
+  },
+  {
+    "dtc": "U214387",
+    "l_dsc": "CAN EVC missing message (PEBR03 / HEVC lost)"
   }
 ]
