@@ -50,7 +50,7 @@ void CmfaEvBattery::enable_lishen_mode() {
   is_lishen_bms = true;
   km_finalized = true;
   if (pack_time_life == 0) {
-    pack_time_life = 0x012AD9;
+    pack_time_life = 1;
   }
 
   static const uint16_t pid_scan_list_lishen[] = {
@@ -61,7 +61,7 @@ void CmfaEvBattery::enable_lishen_mode() {
       PID_POLL_12V_BATTERY, PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING,
       PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING, PID_POLL_CUMULATIVE_ENERGY_IN_REGEN,
       PID_POLL_SOCZ, PID_POLL_USOC, PID_POLL_SOC_MIN, PID_POLL_SOC_MAX,
-      PID_POLL_100MS_CURRENT, PID_POLL_INSTANT_CURRENT,
+      PID_POLL_INSTANT_CURRENT,
       PID_POLL_AVERAGE_TEMPERATURE, PID_POLL_MIN_TEMPERATURE, PID_POLL_MAX_TEMPERATURE,
       PID_POLL_MAX_REGEN, PID_POLL_MAX_DISCHARGE_POWER, PID_POLL_MAX_CHARGE_POWER,
       PID_POLL_END_OF_CHARGE_FLAG, PID_POLL_INTERLOCK_FLAG,
