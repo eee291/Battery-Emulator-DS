@@ -14,11 +14,56 @@ uint16_t CmfaEvBattery::rescale_raw_SOC(uint32_t raw_SOC) {
 static int32_t decode_balance_word(uint32_t raw) {
   return (int32_t)(raw - 0x80000000u);
 }
+
 static int32_t bal_mAh(int32_t v) {
   return (v == INT32_MIN) ? 0 : (v * 125) / 128;
 }
+
 static int32_t bal_s(int32_t v) {
   return (v == INT32_MIN) ? 0 : (v * 225) / 64;
+}
+
+static String fmt_bal_mah(int32_t cur, int32_t init) {
+  if (init == INT32_MIN) {
+    return "—";
+  }
+  String s = String(bal_mAh(cur)) + " mAh";
+  if (cur != init) {
+    s += " (was " + String(bal_mAh(init)) + ")";
+  }
+  return s;
+}
+
+static String fmt_bal_time(int32_t cur, int32_t init) {
+  if (init == INT32_MIN) {
+    return "—";
+  }
+  int32_t sec = bal_s(cur);
+  String s = String(sec) + " s";
+  if (cur != init) {
+    s += " (was " + String(bal_s(init)) + ")";
+  }
+  return s;
+}
+
+static String fmt_duration_hm(uint32_t total_min) {
+  uint32_t hrs = total_min / 60;
+  uint32_t mins = total_min % 60;
+  if (hrs == 0) {
+    return String(mins) + "m";
+  }
+  return String(hrs) + "h " + String(mins) + "m";
+}
+
+static String fmt_kw(uint32_t watts) {
+  return String(watts / 1000.0f, 1) + " kW";
+}
+
+static String html_row(const char* label, const String& value) {
+  return "<div style='display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid #333;'>"
+         "<span style='color:#aaa;'>" +
+         String(label) + "</span><span style='color:#fff;font-weight:500;text-align:right;'>" + value +
+         "</span></div>";
 }
 
 static String decode_dtc_3b(const uint8_t* b) {
@@ -41,6 +86,34 @@ uint8_t CmfaEvBattery::decode_fault_severity(uint8_t b3_127, uint8_t b2_3d7) {
 int32_t CmfaEvBattery::decode_isolation_kOhm(uint16_t raw_431) {
   const uint16_t val = raw_431 >> 2;
   return (val == 0x3FFF) ? -1 : (int32_t)(val / 5);
+}
+
+static const char* decode_bms_state_901e(uint8_t v) {
+  switch (v) {
+    case 0: return "Not used";
+    case 1: return "Slow charge";
+    case 2: return "Fast charge";
+    case 3: return "Initializing";
+    case 4: return "Standby";
+    case 5: return "Normal";
+    case 6: return "Quick drop";
+    case 7: return "Unavailable";
+    default: return "—";
+  }
+}
+
+static const char* decode_req_901f(uint8_t v) {
+  switch (v) {
+    case 0: return "None";
+    case 1: return "Slow charge";
+    case 2: return "Fast charge";
+    case 3: return "Normal";
+    case 4: return "Quick drop";
+    case 5: return "AC charge";
+    case 6: return "Not used";
+    case 7: return "Unavailable";
+    default: return "—";
+  }
 }
 
 void CmfaEvBattery::enable_lishen_mode() {
@@ -94,17 +167,15 @@ void CmfaEvBattery::set_fake_soh(float mode) {
   unsigned long now = millis();
 
   if (cmd == 4 && !was_sleeping) {
-    // Lishen NVROL UDS sequence (10 03 -> 31 01 B0 09 -> 10 03 -> 2E 92 81 01 -> Mode 2 Sleep)
     nvrol_step = 1;
     nvrol_step_ms = now;
-    nvrol_status = "Running NVROL...";
+    nvrol_status = "Starting...";
     return;
   }
   if (cmd == 5 && !was_sleeping) {
-    // Clear LBC2 (0x796) DTCs and read back
     lbc2_clear_step = 1;
     lbc2_clear_ms = now;
-    lbc2_dtc_str = "Clearing LBC2...";
+    lbc2_dtc_str = "Clearing...";
     return;
   }
 
@@ -119,7 +190,7 @@ void CmfaEvBattery::set_fake_soh(float mode) {
     mode_enter_ms = now;
   } else if (cmd == 2) {
     if (was_sleeping) {
-      operating_mode = is_lishen_bms ? 3 : 1;  // Wake into SlowChg on Lishen, True Idle Bal on Sunwoda
+      operating_mode = is_lishen_bms ? 0 : 1;
       transition_from_idle_rev = false;
       mode_enter_ms = now;
     } else {
@@ -129,17 +200,12 @@ void CmfaEvBattery::set_fake_soh(float mode) {
       discharge_power_w = 0;
       return;
     }
-  } else if (cmd == 3) {
-    operating_mode = (operating_mode == 3) ? 1 : 3;
-    transition_from_idle_rev = false;
-    mode_enter_ms = now;
   } else {
     operating_mode = 0;
     transition_from_idle_rev = false;
     mode_enter_ms = now;
   }
 
-  // Exact real-car 30 7F / 33 7F wakeup burst when waking from NVROL Sleep
   if (was_sleeping && operating_mode != 2) {
     has_rx_127 = false;
     waking_from_sleep = true;
@@ -197,131 +263,143 @@ void CmfaEvBattery::update_values() {
   }
 }
 
-template <typename T>
-inline String& operator<<(String& str, const T& value) {
-  str += value;
-  return str;
-}
-
-static const char* decode_901e(uint8_t v) {
-  switch (v) {
-    case 0: return "NotUsed(0)";
-    case 1: return "SlowChg(1)";
-    case 2: return "FastChg(2)";
-    case 3: return "Init(3)";
-    case 4: return "Transitory(4)";
-    case 5: return "Normal(5)";
-    case 6: return "QuickDrop(6)";
-    case 7: return "Unavail(7)";
-    default: return "...";
-  }
-}
-
-static const char* decode_901f(uint8_t v) {
-  switch (v) {
-    case 0: return "NoReq(0)";
-    case 1: return "SlowChg(1)";
-    case 2: return "FastChg(2)";
-    case 3: return "Normal(3)";
-    case 4: return "QuickDrop(4)";
-    case 5: return "Cameleon(5)";
-    case 6: return "NotUsed(6)";
-    case 7: return "Unavail(7)";
-    default: return "...";
-  }
-}
-
 String CmfaEvBattery::get_uds_info_html() {
-  String content;
-  content.reserve(2400);
+  String c;
+  c.reserve(3200);
 
+  unsigned long now = millis();
   String mode_str;
+  String mode_color = "#2e7d32";
   if (waking_from_sleep) {
-    mode_str = "WAKING BMS (3D3=30 7F -> 33 7F)...";
+    mode_str = "Waking BMS...";
+    mode_color = "#ef6c00";
   } else if (operating_mode == 0) {
-    mode_str = "REAL IDLE_REV / NORMAL (3D7=2A, 43C=55, 3D4=C0 72)";
+    mode_str = "Normal";
+    mode_color = "#2e7d32";
   } else if (operating_mode == 1) {
-    mode_str = "TRUE IDLE BALANCE (3D7=24, 43C=95, 3D4=98 02)";
-  } else if (operating_mode == 3) {
-    mode_str = "EXACT SLOW_CHARGE BAL (3D4=97 22, 135=80 B1)";
+    mode_str = "Idle Balance";
+    mode_color = "#00838f";
   } else {
-    unsigned long sleep_elapsed_s = (millis() - sleep_seq_start_ms) / 1000;
-    bool bms_silent = (millis() - last_bms_rx_ms) > 1500;
-    if (sleep_elapsed_s < 4) {
-      mode_str = "SLEEP: NVROL RAMP (" + String(5 - sleep_elapsed_s) + "s)";
-    } else if (sleep_elapsed_s < 5) {
-      mode_str = "SLEEP: 4-ID PRE-SLEEP (135/3D3/3D4/3D5)";
+    unsigned long elapsed_s = (now - sleep_seq_start_ms) / 1000;
+    bool bms_silent = (now - last_bms_rx_ms) > 1500;
+    mode_color = "#6a1b9a";
+    if (elapsed_s < 5) {
+      mode_str = "Entering Sleep (" + String(5 - elapsed_s) + "s)";
+    } else if (bms_silent) {
+      mode_str = "Asleep (" + String(elapsed_s - 5) + "s)";
     } else {
-      mode_str = "SLEEP: CAN SILENT (" + String(sleep_elapsed_s - 5) + "s) - BMS " +
-                 (bms_silent ? "ASLEEP (0W | Tap Button to Wake)" : "STILL TX (Check Pin B 3FB1!)");
+      mode_str = "Waiting for BMS Sleep (" + String(elapsed_s - 5) + "s)";
     }
   }
 
-  String status_3d4;
-  if (operating_mode == 2 && (millis() - sleep_seq_start_ms >= 5000)) {
-    status_3d4 = "SILENT";
-  } else if (km_finalized && time_finalized) {
-    status_3d4 = "ACTIVE";
-  } else {
-    status_3d4 = "RETRY(#" + String(time_zero_retries) + ")";
-  }
-
-  const char* reload_delay = (operating_mode == 2) ? "2500" : "250";
-  uint32_t hrs = absolute_time_saved / 60;
-  uint32_t mins = absolute_time_saved % 60;
+  const char* reload_ms = (operating_mode == 2) ? "2500" : "250";
+  float soc_u_pct = is_lishen_bms ? (soc_u / 100.0f) : (soc_u * 0.5f);
+  float soc_z_pct = is_lishen_bms ? (soc_z > 6 ? (soc_z - 6) * 0.5f : 0.0f) : (soc_z * 0.5f);
+  float soh_pct = is_lishen_bms ? (soh_average / 100.0f) : (soh_average * 0.5f);
+  int32_t inst_cur_mA = is_lishen_bms ? (((int32_t)instant_current_raw - 48000) * 25)
+                                      : (((int32_t)instant_current_raw - 32767) * 250);
+  int32_t can_cur_mA = ((int32_t)current_raw - 2000) * 250;
+  uint32_t sum_v_mV = is_lishen_bms ? ((average_voltage_of_cells * 125u) / 128u)
+                                    : ((average_voltage_of_cells * 125u) / 16u);
+  uint32_t pwr_mult = is_lishen_bms ? 10u : 250u;
   int32_t cell_delta = (int32_t)highest_cell_voltage_mv - (int32_t)lowest_cell_voltage_mv;
   uint8_t sev = decode_fault_severity(severity_127, severity_3d7);
   int32_t iso_k = decode_isolation_kOhm(isolation_431);
 
-  float soc_u_pct = is_lishen_bms ? (soc_u / 100.0f) : (soc_u * 0.5f);
-  float soc_z_pct = is_lishen_bms ? (soc_z > 6 ? (soc_z - 6) * 0.5f : 0.0f) : (soc_z * 0.5f);
-  float soh_pct = is_lishen_bms ? (soh_average / 100.0f) : (soh_average * 0.5f);
-  uint32_t soh_pptt_disp = is_lishen_bms ? soh_average : (soh_average * 50u);
-  int32_t inst_cur_mA = is_lishen_bms ? (((int32_t)instant_current_raw - 48000) * 25)
-                                      : (((int32_t)instant_current_raw - 32767) * 250);
-  uint32_t sum_v_mV = is_lishen_bms ? ((average_voltage_of_cells * 125u) / 128u)
-                                    : ((average_voltage_of_cells * 125u) / 16u);
-  uint32_t pwr_mult = is_lishen_bms ? 10u : 250u;
+  String card_open = "<div style='background:#1f2428;border:1px solid #363c42;border-radius:10px;padding:12px 14px;margin:10px auto;max-width:460px;text-align:left;'>";
+  String card_hdr_open = "<div style='font-size:0.8em;text-transform:uppercase;letter-spacing:0.06em;color:#7ec8e3;margin-bottom:6px;font-weight:bold;'>";
 
-  // clang-format off
-  content << "<h4>BMS Variant: " << (is_lishen_bms ? "LISHEN / ZOE-STYLE (Type B, LBC+LBC2)" : "SUNWODA (Type A, BMSSW590)") << "</h4>"
-             "<h4>Mode: " << mode_str << "</h4>"
-             "<h4>Balancing Switches (0x912B): " << active_balance_cells << " cells active [" << balance_hex_status << "]</h4>"
-             "<h4><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#2e7d32;margin:4px'>Normal (IDLE_REV)</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#00838f;margin:4px'>True Idle Balance</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#6a1b9a;margin:4px'>Sleep / Wake Cycle</button>"
-             "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=3').then(()=>setTimeout(()=>location.reload()," << reload_delay << "))\" style='background:#e65100;margin:4px'>Exact SlowChg Bal</button>";
+  // Top Header Card & Mode Controls
+  c += "<div style='max-width:460px;margin:0 auto 10px;text-align:center;'>";
+  c += "<div style='display:flex;justify-content:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;'>";
+  c += "<span style='background:#2b3137;padding:4px 10px;border-radius:12px;font-size:0.85em;'>" +
+       String(is_lishen_bms ? "Lishen (LBC + LBC2)" : "Sunwoda") + "</span>";
+  c += "<span style='background:" + mode_color + ";color:#fff;padding:4px 10px;border-radius:12px;font-size:0.85em;font-weight:bold;'>" +
+       mode_str + "</span></div>";
+
+  String btn_style = "border:none;border-radius:8px;color:#fff;padding:8px 13px;margin:3px;font-weight:bold;cursor:pointer;";
+  c += "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=0').then(()=>setTimeout(()=>location.reload()," + String(reload_ms) + "))\" style='" + btn_style + "background:#2e7d32;'>Normal</button>";
+  c += "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=1').then(()=>setTimeout(()=>location.reload()," + String(reload_ms) + "))\" style='" + btn_style + "background:#00838f;'>Idle Balance</button>";
+  c += "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=2').then(()=>setTimeout(()=>location.reload()," + String(reload_ms) + "))\" style='" + btn_style + "background:#6a1b9a;'>" +
+       String(operating_mode == 2 ? "Wake BMS" : "Sleep / Wake") + "</button>";
   if (is_lishen_bms) {
-    content << "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=4').then(()=>setTimeout(()=>location.reload(),1800))\" style='background:#4e342e;margin:4px'>Lishen NVROL Reset</button>"
-               "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=5').then(()=>setTimeout(()=>location.reload(),800))\" style='background:#37474f;margin:4px'>Clear LBC2 DTCs</button>";
+    c += "<br><button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=4').then(()=>setTimeout(()=>location.reload(),1800))\" style='" + btn_style + "background:#5d4037;font-size:0.85em;'>NVROL Reset</button>";
+    c += "<button onclick=\"fetch('/updateFakeBattery?battery=1&SOH=5').then(()=>setTimeout(()=>location.reload(),800))\" style='" + btn_style + "background:#455a64;font-size:0.85em;'>Clear LBC2 DTCs</button>";
   }
-  content << "</h4>"
-             "<h4>SOC U (0x9002): " << soc_u_pct << "% | SOC Z (0x9001): " << soc_z_pct << "%</h4>"
-             "<h4>Cells: #" << lowest_cell_voltage_number << " (" << lowest_cell_voltage_mv << "mV) - #" << highest_cell_voltage_number << " (" << highest_cell_voltage_mv << "mV) | Delta: " << cell_delta << "mV</h4>";
+  c += "</div>";
+
+  // Card 1: Cell Balancing
+  c += card_open + card_hdr_open + "Cell Balancing</div>";
+  String bal_badge = (active_balance_cells > 0)
+                         ? ("<span style='color:#4caf50;font-weight:bold;'>Active (" + String(active_balance_cells) + " cells)</span>")
+                         : "<span style='color:#bbb;'>Off</span>";
+  c += html_row("Status", bal_badge);
+  if (active_balance_cells > 0) {
+    c += html_row("Cells", balance_summary);
+  }
   if (is_lishen_bms) {
-    content << "<h4>Fault Sev: " << (sev == FAULT_SEVERITY_UNKNOWN ? String("?") : String(sev)) << " | Iso (0x431): " << (iso_k < 0 ? String("?") : String(iso_k) + "k&Omega;") << " | BMS(9259): " << bms_state_9259 << " | TempFlag(9281): " << (temporisation_9281 == 0xFF ? String("?") : String(temporisation_9281)) << "</h4>"
-               "<h4>LBC2 DTCs (0x7B6): " << lbc2_dtc_str << " | Safety(9216): " << (safety_mode_root_cause < 0 ? String("?") : "0x" + String(safety_mode_root_cause, HEX)) << " | NVROL: " << nvrol_status << "</h4>"
-               "<h4>Bal Cap Tot/Wake/Slp: " << bal_mAh(balance_capacity_total) << " / " << bal_mAh(balance_capacity_wake) << " / " << bal_mAh(balance_capacity_sleep) << " mAh</h4>"
-               "<h4>Bal Time Tot/Wake/Slp: " << bal_s(balance_time_total) << " / " << bal_s(balance_time_wake) << " / " << bal_s(balance_time_sleep) << " s</h4>";
+    c += html_row("Capacity Total", fmt_bal_mah(balance_capacity_total, initial_balance_capacity_total));
+    c += html_row("Capacity Wake / Sleep", String(bal_mAh(balance_capacity_wake)) + " / " + String(bal_mAh(balance_capacity_sleep)) + " mAh");
+    c += html_row("Time Total", fmt_bal_time(balance_time_total, initial_balance_time_total));
+    c += html_row("Time Wake / Sleep", String(bal_s(balance_time_wake)) + " / " + String(bal_s(balance_time_sleep)) + " s");
     if (cell_soc_min != INT16_MIN && cell_soc_max != INT16_MIN) {
-      content << "<h4>Cell SOC Min/Max/Delta: " << (cell_soc_min / 100.0f) << "% / " << (cell_soc_max / 100.0f) << "% / " << ((cell_soc_max - cell_soc_min) / 100.0f) << "%</h4>";
+      c += html_row("Cell SOC Min / Max / &Delta;", String(cell_soc_min / 100.0f, 1) + "% / " + String(cell_soc_max / 100.0f, 1) + "% / " + String((cell_soc_max - cell_soc_min) / 100.0f, 2) + "%");
+    }
+    String temp_flag_str = (temporisation_9281 == 0xFF) ? "—" : (temporisation_9281 ? "Active" : "Inactive");
+    c += html_row("Sleep Balance Flag", temp_flag_str);
+  }
+  c += "</div>";
+
+  // Card 2: Battery State & Health
+  c += card_open + card_hdr_open + "Battery Overview</div>";
+  c += html_row("SOC (Usable / Display)", String(soc_u_pct, 2) + "% / " + String(soc_z_pct, 1) + "%");
+  c += html_row("SOH", String(soh_pct, 2) + "%");
+  if (is_lishen_bms && (soh_available_power > 0 || soh_generated_power > 0)) {
+    c += html_row("SOH Power (Avail / Regen)", String(soh_available_power / 10.0f, 1) + "% / " + String(soh_generated_power / 10.0f, 1) + "%");
+  }
+  c += html_row("Pack Voltage", String(sum_v_mV / 1000.0f, 2) + " V" + (pack_voltage_uds_dV > 0 ? " (BMS: " + String(pack_voltage_uds_dV / 10.0f, 1) + " V)" : ""));
+  c += html_row("Lowest Cell", "#" + String(lowest_cell_voltage_number) + " &middot; " + String(lowest_cell_voltage_mv) + " mV");
+  c += html_row("Highest Cell", "#" + String(highest_cell_voltage_number) + " &middot; " + String(highest_cell_voltage_mv) + " mV");
+  c += html_row("Cell Delta", String(cell_delta) + " mV");
+  c += html_row("Current (Instant / Pack)", String(inst_cur_mA / 1000.0f, 2) + " A / " + String(can_cur_mA / 1000.0f, 2) + " A");
+  c += html_row("12V Battery", String(lead_acid_voltage / 1000.0f, 2) + " V");
+  c += html_row("Temperature (Min / Avg / Max)", String(minimum_temperature / 10.0f, 1) + " / " + String(average_temperature / 10.0f, 1) + " / " + String(maximum_temperature / 10.0f, 1) + " &deg;C");
+  c += "</div>";
+
+  // Card 3: Power Limits & Diagnostics
+  c += card_open + card_hdr_open + "Power &amp; Diagnostics</div>";
+  c += html_row("BMS Limits (Chg / Dis)", fmt_kw(charge_power_w) + " / " + fmt_kw(discharge_power_w));
+  c += html_row("Max Limits (Chg / Regen / Dis)", fmt_kw(maximum_charge_power * pwr_mult) + " / " + fmt_kw(max_regen_power * pwr_mult) + " / " + fmt_kw(max_discharge_power * pwr_mult));
+  c += html_row("Interlock", interlock_flag == 2 ? "Closed" : "Open");
+  c += html_row("Charge Status", end_of_charge ? "Stop (Full)" : "OK");
+  if (is_lishen_bms) {
+    String sev_str = (sev == FAULT_SEVERITY_UNKNOWN) ? "—" : (sev == 0 ? "<span style='color:#4caf50;'>0 (OK)</span>" : "<span style='color:#ff9800;'>" + String(sev) + "</span>");
+    c += html_row("Fault Severity", sev_str);
+    c += html_row("Isolation Resistance", iso_k < 0 ? "—" : String(iso_k) + " k&Omega;");
+    c += html_row("Safety Mode Lock", safety_mode_root_cause < 0 ? "—" : (safety_mode_root_cause == 0 ? "None" : "Active (" + String(safety_mode_root_cause) + ")"));
+    c += html_row("BMS Mode", String(bms_state_9259));
+    c += html_row("LBC2 Faults", lbc2_dtc_str);
+    if (nvrol_status != "Idle") {
+      c += html_row("NVROL Reset", nvrol_status);
     }
   } else {
-    content << "<h4>UDS State (0x901E): " << decode_901e(uds_bms_state_901e) << " | Req (0x901F): " << decode_901f(uds_req_from_can_901f) << " | EOC: " << (end_of_charge ? "STOP(1)" : "OK(0)") << "</h4>";
+    c += html_row("BMS State", String(decode_bms_state_901e(uds_bms_state_901e)));
+    c += html_row("Vehicle Request", String(decode_req_901f(uds_req_from_can_901f)));
   }
-  content << "<h4>0x127 B0: 0x" << String(rx_127_b0, HEX) << " | 0x3D7 B0: 0x" << String(rx_3d7_b0, HEX) << " | 0x43C B0: 0x" << String(rx_43c_b0, HEX) << "</h4>"
-             "<h4>0x3D6 Chg/Dis: " << charge_power_w << "W / " << discharge_power_w << "W | 0x3D4: " << status_3d4 << "</h4>"
-             "<h4>SOH Average (0x9003): " << soh_pct << "% (" << soh_pptt_disp << "pptt)</h4>"
-             "<h4>Instant / CAN current: " << inst_cur_mA << "mA / " << (((int32_t)current_raw - 2000) * 250) << "mA</h4>"
-             "<h4>12V (0x9011): " << lead_acid_voltage << "mV | SumV (0x9006): " << sum_v_mV << "mV</h4>"
-             "<h4>Max regen / dis / chg: " << (max_regen_power * pwr_mult) << "W / " << (max_discharge_power * pwr_mult) << "W / " << (maximum_charge_power * pwr_mult) << "W</h4>"
-             "<h4>Temp avg / min / max: " << (average_temperature / 10.0f) << " / " << (minimum_temperature / 10.0f) << " / " << (maximum_temperature / 10.0f) << " &deg;C</h4>"
-             "<h4>Energy dis / chg: " << cumulative_energy_when_discharging << "Wh / " << cumulative_energy_when_charging << "Wh</h4>"
-             "<h4>Batt mileage (0x91CF): " << pack_time_life << "km (was " << int32_t(initial_pack_time_life) << "km)</h4>"
-             "<h4>Pack time life (0x91C1): " << absolute_time_saved << "m [" << hrs << "h " << mins << "m] (was " << int32_t(initial_absolute_time_saved) << "m)</h4>";
-  // clang-format on
+  c += "</div>";
 
-  return content;
+  // Card 4: Lifetime Counters
+  c += card_open + card_hdr_open + "Lifetime Counters</div>";
+  c += html_row("Energy Charged", String(cumulative_energy_when_charging / 1000.0f, 2) + " kWh");
+  c += html_row("Energy Discharged", String(cumulative_energy_when_discharging / 1000.0f, 2) + " kWh");
+  if (is_lishen_bms) {
+    c += html_row("Energy Regen", String(cumulative_energy_in_regen / 1000.0f, 2) + " kWh");
+  }
+  c += html_row("Mileage", String(pack_time_life) + " km");
+  c += html_row("Pack Runtime", fmt_duration_hm(absolute_time_saved));
+  c += "</div>";
+
+  return c;
 }
 
 void CmfaEvBattery::handle_lbc2_response(CAN_frame rx_frame) {
@@ -360,44 +438,43 @@ void CmfaEvBattery::handle_lbc2_response(CAN_frame rx_frame) {
     for (uint16_t i = 3; i + 3 < lbc2_rx_len; i += 4) {
       if (cnt > 0) out += ", ";
       out += decode_dtc_3b(&lbc2_rx_buf[i]);
-      out += (lbc2_rx_buf[i + 3] & 0x01) ? "(ACT)" : "(CONF)";
+      out += (lbc2_rx_buf[i + 3] & 0x01) ? " (Active)" : " (Confirmed)";
       cnt++;
     }
-    lbc2_dtc_str = (cnt == 0) ? "None (0 DTCs)" : out;
+    lbc2_dtc_str = (cnt == 0) ? "<span style='color:#4caf50;'>None</span>" : "<span style='color:#ff9800;'>" + out + "</span>";
   }
 }
 
 void CmfaEvBattery::poll_lbc2_and_nvrol(unsigned long currentMillis) {
-  // 1. Lishen NVROL UDS sequence (10 03 -> 31 01 B0 09 -> 10 03 -> 2E 92 81 01 -> Mode 2 Sleep)
   if (nvrol_step > 0) {
     unsigned long ndt = currentMillis - nvrol_step_ms;
     if (nvrol_step == 1) {
       CAN_frame f = {.FD = false, .ext_ID = false, .DLC = 8, .ID = LBC_UDS_REQUEST_ID,
                      .data = {0x02, 0x10, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55}};
       transmit_can_frame(&f);
-      nvrol_status = "Sent 10 03";
+      nvrol_status = "Step 1/4: Extended session";
       nvrol_step = 2;
     } else if (nvrol_step == 2 && ndt >= 250) {
       CAN_frame f = {.FD = false, .ext_ID = false, .DLC = 8, .ID = LBC_UDS_REQUEST_ID,
                      .data = {0x04, 0x31, 0x01, 0xB0, 0x09, 0x55, 0x55, 0x55}};
       transmit_can_frame(&f);
-      nvrol_status = "Sent 31 01 B0 09";
+      nvrol_status = "Step 2/4: Reset routine";
       nvrol_step = 3;
     } else if (nvrol_step == 3 && ndt >= 800) {
       CAN_frame f = {.FD = false, .ext_ID = false, .DLC = 8, .ID = LBC_UDS_REQUEST_ID,
                      .data = {0x02, 0x10, 0x03, 0x55, 0x55, 0x55, 0x55, 0x55}};
       transmit_can_frame(&f);
-      nvrol_status = "Sent 2nd 10 03";
+      nvrol_status = "Step 3/4: Extended session";
       nvrol_step = 4;
     } else if (nvrol_step == 4 && ndt >= 1050) {
       CAN_frame f = {.FD = false, .ext_ID = false, .DLC = 8, .ID = LBC_UDS_REQUEST_ID,
                      .data = {0x04, 0x2E, 0x92, 0x81, 0x01, 0x55, 0x55, 0x55}};
       transmit_can_frame(&f);
-      nvrol_status = "Sent 2E 92 81 01";
+      nvrol_status = "Step 4/4: Setting sleep flag";
       nvrol_step = 5;
     } else if (nvrol_step == 5 && ndt >= 1400) {
       nvrol_step = 0;
-      nvrol_status = "Done -> Sleeping";
+      nvrol_status = "Complete — entering sleep";
       operating_mode = 2;
       sleep_seq_start_ms = currentMillis;
       charge_power_w = 0;
@@ -410,7 +487,6 @@ void CmfaEvBattery::poll_lbc2_and_nvrol(unsigned long currentMillis) {
     return;
   }
 
-  // 2. LBC2 Clear DTC sequence (0x796)
   if (lbc2_clear_step > 0) {
     unsigned long cdt = currentMillis - lbc2_clear_ms;
     if (lbc2_clear_step == 1) {
@@ -433,7 +509,6 @@ void CmfaEvBattery::poll_lbc2_and_nvrol(unsigned long currentMillis) {
     return;
   }
 
-  // 3. Periodic LBC2 DTC poll every 15s on Lishen packs
   if (last_lbc2_poll_ms == 0 || (currentMillis - last_lbc2_poll_ms >= 15000)) {
     last_lbc2_poll_ms = currentMillis;
     CAN_frame f = {.FD = false, .ext_ID = false, .DLC = 8, .ID = LBC2_UDS_REQUEST_ID,
@@ -479,7 +554,6 @@ void CmfaEvBattery::handle_incoming_can_frame(CAN_frame rx_frame) {
       severity_3d7 = rx_frame.data.u8[2];
       break;
     case 0x431:
-      // Transmitted by LBC2 on Lishen packs (isolation resistance in kOhm)
       datalayer_battery->status.CAN_battery_still_alive = CAN_STILL_ALIVE;
       isolation_431 = (rx_frame.data.u8[0] << 8) | rx_frame.data.u8[1];
       enable_lishen_mode();
@@ -530,7 +604,6 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
       if (length >= 4) enable_lishen_mode();
       instant_current_raw = value;
       break;
-    case PID_POLL_100MS_CURRENT: averaged_current_raw = value; break;
     case PID_POLL_MAX_REGEN: max_regen_power = (uint16_t)value; break;
     case PID_POLL_MAX_DISCHARGE_POWER: max_discharge_power = (uint16_t)value; break;
     case PID_POLL_12V_BATTERY:
@@ -636,7 +709,6 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
         time_finalized = true;
       } else if (!time_finalized) {
         if (time_retry_start_ms == 0) time_retry_start_ms = now;
-        time_zero_retries++;
         if (now - time_retry_start_ms >= 3000) {
           initial_absolute_time_saved = 0;
           if (absolute_time_saved == 0) absolute_time_saved = 1;
@@ -647,15 +719,6 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
     }
     case PID_POLL_BALANCE_SWITCHES: {
       uint8_t total_bits = 0;
-      String hex_dump = "";
-      uint16_t start_b = (length > 9) ? (length - 9) : 0;
-      for (uint16_t b = start_b; b < length; b++) {
-        uint8_t byte_val = data[b];
-        if (byte_val < 0x10) hex_dump += "0";
-        String h = String(byte_val, HEX);
-        h.toUpperCase();
-        hex_dump += h;
-      }
       uint8_t cells = datalayer_battery->info.number_of_cells;
       if (length >= (cells + 7) / 8) {
         for (uint8_t i = 0; i < cells; i++) {
@@ -665,7 +728,43 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
         }
       }
       active_balance_cells = total_bits;
-      balance_hex_status = (total_bits > 0) ? hex_dump : "ALL OFF";
+      if (total_bits == 0) {
+        balance_summary = "None";
+      } else if (total_bits == cells) {
+        balance_summary = "All " + String(cells) + " cells";
+      } else if (total_bits > 50) {
+        String off_list = "";
+        uint8_t off_cnt = 0;
+        for (uint8_t i = 0; i < cells; i++) {
+          if (!datalayer_battery->status.cell_balancing_status[i]) {
+            if (off_cnt > 0) off_list += ", ";
+            if (off_cnt < 8) {
+              off_list += "#" + String(i + 1);
+            } else {
+              off_list += "...";
+              break;
+            }
+            off_cnt++;
+          }
+        }
+        balance_summary = "All except " + off_list;
+      } else {
+        String on_list = "";
+        uint8_t on_cnt = 0;
+        for (uint8_t i = 0; i < cells; i++) {
+          if (datalayer_battery->status.cell_balancing_status[i]) {
+            if (on_cnt > 0) on_list += ", ";
+            if (on_cnt < 10) {
+              on_list += "#" + String(i + 1);
+            } else {
+              on_list += "...";
+              break;
+            }
+            on_cnt++;
+          }
+        }
+        balance_summary = on_list;
+      }
       break;
     }
     default: {
@@ -715,9 +814,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     }
   }
 
-  // =========================================================================
-  // MODE 2: EXACT REAL-CAR CAN SLEEP (report_2 Gaps #5-#8)
-  // =========================================================================
+  // MODE 2: REAL-CAR CAN SLEEP (0..4s NVROL ramp | 4..5s 4-ID pre-sleep | >=5s silence)
   if (operating_mode == 2) {
     unsigned long sleep_dt = currentMillis - sleep_seq_start_ms;
     if (sleep_dt >= 5000) return;
@@ -793,7 +890,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
           default: break;
         }
       } else {
-        // Phase 2 (4000..5000ms): ONLY 0x135, 0x3D3(44), 0x3D4(80 04), 0x3D5(E0)
         const uint8_t d3d3[8] = {0x44, 0x1E, 0x00, 0x01, (uint8_t)(flip_3d3 ? 0x5D : 0xB2), 0xA0, (uint8_t)(flip_3d3 ? 0xB2 : 0x5D), 0xCB};
         memcpy(CMFA_3D3.data.u8, d3d3, 8);
         CMFA_3D4.data.u8[6] = 0x80;
@@ -819,9 +915,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
     return;
   }
 
-  // =========================================================================
-  // EXACT REAL-CAR WAKEUP BURST (3D3=30 7F -> +50ms -> 33 7F -> +65ms init, NO 0x431 TX!)
-  // =========================================================================
+  // EXACT REAL-CAR WAKEUP BURST (3D3=30 7F -> +50ms -> 33 7F -> +65ms init)
   if (!has_rx_127) {
     unsigned long wdt = currentMillis - wake_burst_start_ms;
     if (waking_from_sleep && wdt >= 3000) {
@@ -953,7 +1047,7 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_135.data.u8[3] = 0x80;
       CMFA_135.data.u8[4] = 0x01;
     } else if (operating_mode == 0) {
-      // MODE 0: REAL IDLE_REV / NORMAL READY (3D7=0x2A, 43C=0x55, Req=3)
+      // MODE 0: REAL IDLE_REV (auto-balances Lishen with 0 DTCs, pauses 0x231..0x262)
       send_2xx = false;
       send_500 = true;
       const uint8_t d134[8] = {0x97, 0x4E, 0xDC, 0x59, 0x81, 0x8C, 0x7C, 0x00};
@@ -995,8 +1089,8 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       CMFA_3D5.data.u8[6] = 0x00;
       CMFA_135.data.u8[3] = 0x80;
       CMFA_135.data.u8[4] = 0x01;
-    } else if (operating_mode == 1) {
-      // MODE 1: TRUE IDLE BALANCE (Verified Sunwoda 36-cell alternating balancing, 3D4=98 02 [Req=0])
+    } else {
+      // MODE 1: TRUE IDLE BALANCE (verified Sunwoda 36-cell alternating balancing)
       if (transition_from_idle_rev && mdt < 1000) {
         if (mdt < 200) {
           send_2xx = false;
@@ -1058,58 +1152,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
       }
       CMFA_135.data.u8[3] = 0x80;
       CMFA_135.data.u8[4] = 0x01;
-    } else {
-      // MODE 3: EXACT saulius_log.txt ACTIVE SLOW_CHARGE (Triggers Lishen AC-charge balancing!)
-      send_2xx = true;
-      send_500 = false;
-      if (mdt < 500) {
-        const uint8_t d134[8] = {0x97, 0x90, 0x98, 0x65, 0xC2, 0x4C, 0x80, 0x00};
-        const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x27, 0x10, 0x27, 0x10};
-        const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x4A, 0x48, 0x76, 0x10};
-        const uint8_t d261[8] = {0xAA, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x0F};
-        const uint8_t d262[8] = {0x00, 0xB6, 0x00, 0x24, 0x01, 0x60, 0x00, 0x0C};
-        const uint8_t d3d3[8] = {0x47, 0x1E, 0x00, 0x01, b4_3d3, 0xA0, b6_3d3, 0xCA};
-        const uint8_t d42b[7] = {0x5C, 0x00, 0x21, 0xB0, 0x00, 0x00, 0x00};
-        const uint8_t d442[6] = {0x55, 0x00, 0x29, 0x00, 0x5C, 0x10};
-        memcpy(CMFA_134.data.u8, d134, 8);
-        memcpy(CMFA_231.data.u8, d231, 8);
-        memcpy(CMFA_251.data.u8, d251, 8);
-        memcpy(CMFA_261.data.u8, d261, 8);
-        memcpy(CMFA_262.data.u8, d262, 8);
-        memcpy(CMFA_3D3.data.u8, d3d3, 8);
-        memcpy(CMFA_42B.data.u8, d42b, 7);
-        memcpy(CMFA_442.data.u8, d442, 6);
-        CMFA_3D5.data.u8[3] = 0x40;
-        CMFA_3D4.data.u8[6] = 0x80;
-        CMFA_3D4.data.u8[7] = 0x04;
-        CMFA_135.data.u8[3] = 0x80;
-        CMFA_135.data.u8[4] = 0x01;
-      } else {
-        const uint8_t d134[8] = {0x91, 0x4F, 0xB2, 0x5F, 0xC2, 0x4C, 0x80, 0x00};
-        const uint8_t d231[8] = {0x27, 0x10, 0x27, 0x10, 0x5D, 0x3E, 0x28, 0x32};
-        const uint8_t d251[8] = {0x00, 0x00, 0x00, 0xB2, 0x52, 0x51, 0x76, 0x10};
-        const uint8_t d261[8] = {0x55, 0x03, 0x00, 0x00, 0x27, 0x10, 0x27, 0x0F};
-        const uint8_t d262[8] = {0x01, 0x4B, 0x00, 0x29, 0x01, 0xC7, 0x00, 0x11};
-        const uint8_t d3d3[8] = {0x47, 0x1F, 0x00, 0x02, b4_3d3, 0x20, b6_3d3, 0xD9};
-        const uint8_t d42b[7] = {0x61, 0x07, 0xA4, 0x2A, 0x06, 0x82, 0x00};
-        const uint8_t d442[6] = {0x5F, 0x04, 0x2A, 0x51, 0x68, 0x08};
-        memcpy(CMFA_134.data.u8, d134, 8);
-        memcpy(CMFA_231.data.u8, d231, 8);
-        memcpy(CMFA_251.data.u8, d251, 8);
-        memcpy(CMFA_261.data.u8, d261, 8);
-        memcpy(CMFA_262.data.u8, d262, 8);
-        memcpy(CMFA_3D3.data.u8, d3d3, 8);
-        memcpy(CMFA_42B.data.u8, d42b, 7);
-        memcpy(CMFA_442.data.u8, d442, 6);
-        CMFA_3D5.data.u8[3] = 0x60;
-        CMFA_3D4.data.u8[6] = 0x97;
-        CMFA_3D4.data.u8[7] = 0x22;
-        CMFA_135.data.u8[3] = 0x80;
-        CMFA_135.data.u8[4] = 0xB1;
-      }
-      CMFA_511.data.u8[0] = 0x04;
-      CMFA_3D5.data.u8[5] = 0x00;
-      CMFA_3D5.data.u8[6] = 0x00;
     }
 
     CMFA_3D4.data.u8[0] = (pack_time_life >> 16) & 0xFF;
@@ -1179,7 +1221,6 @@ void CmfaEvBattery::transmit_can(unsigned long currentMillis) {
 void CmfaEvBattery::setup(void) {
   setup_uds(LBC_UDS_REQUEST_ID, LBC_UDS_RESPONSE_ID);
 
-  // Default Sunwoda scan list — automatically switches to Lishen list on first 0x431 RX or 2B/4B DID reply!
   static const uint16_t pid_scan_list_sunwoda[] = {
       PID_POLL_PACK_TIME_LIFE, PID_POLL_ABSOLUTE_TIME_SAVED, PID_POLL_BALANCE_SWITCHES,
       PID_POLL_BMS_STATE_ON_CAN, PID_POLL_REQUEST_FROM_CAN,

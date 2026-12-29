@@ -97,7 +97,6 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_BALANCE_CAPACITY_SLEEP = 0x9251;
   static const int PID_POLL_BALANCE_TIME_SLEEP = 0x9252;
   static const int PID_POLL_BMS_STATE = 0x9259;
-  static const int PID_POLL_100MS_CURRENT = 0x925D;
   static const int PID_POLL_LISHEN_ABS_TIME_SAVED = 0x9261;
   static const int PID_POLL_BALANCE_CAPACITY_WAKE = 0x9262;
   static const int PID_POLL_BALANCE_TIME_WAKE = 0x9263;
@@ -176,7 +175,7 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_CELL_71 = 0x9069;
   static const int PID_POLL_CELL_72 = 0x906A;
 
-  // EVC TX frames (Note: 0x431 removed — 0x431 is transmitted by LBC2 on Lishen packs!)
+  // EVC TX frames (0x431 omitted — transmitted by LBC2 on Lishen packs)
   CAN_frame CMFA_1EA = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x1EA, .data = {0x00}};
   CAN_frame CMFA_125 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x125, .data = {0x7D, 0x7D, 0x7D, 0x07, 0x82, 0x6A, 0x8A}};
   CAN_frame CMFA_134 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x134, .data = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00}};
@@ -220,14 +219,13 @@ class CmfaEvBattery : public UdsCanBattery {
   uint8_t counter_100ms_443 = 0;
   uint16_t tick_100ms_count = 0;
 
-  // Startup retry state for 0x91C1 / 0x9261 (time) & 0x91CF (mileage)
+  // Startup retry state for time & mileage DIDs
   unsigned long time_retry_start_ms = 0;
-  uint8_t time_zero_retries = 0;
   bool time_finalized = false;
   unsigned long km_retry_start_ms = 0;
   bool km_finalized = false;
 
-  // 0 = Real IDLE_REV, 1 = True Idle Bal (Sunwoda), 2 = NVROL Sleep, 3 = Exact SlowChg (Lishen Bal)
+  // 0 = Normal (Lishen Auto-Balance), 1 = Idle Balance (Sunwoda), 2 = Sleep / Wake Cycle
   uint8_t operating_mode = 0;
   uint8_t rx_127_b0 = 0;
   uint8_t rx_3d7_b0 = 0;
@@ -238,7 +236,7 @@ class CmfaEvBattery : public UdsCanBattery {
   uint8_t uds_bms_state_901e = 0xFF;
   uint8_t uds_req_from_can_901f = 0xFF;
   uint8_t active_balance_cells = 0;
-  String balance_hex_status = "None";
+  String balance_summary = "None";
 
   // LBC2 (0x796/0x7B6) standalone DTC reader/clearer + Lishen NVROL UDS sequencer
   uint8_t lbc2_rx_buf[64] = {0};
@@ -246,12 +244,12 @@ class CmfaEvBattery : public UdsCanBattery {
   uint16_t lbc2_rx_len = 0;
   unsigned long last_lbc2_poll_ms = 0;
   bool lbc2_present = false;
-  String lbc2_dtc_str = "Not detected";
+  String lbc2_dtc_str = "Checking...";
   uint8_t lbc2_clear_step = 0;
   unsigned long lbc2_clear_ms = 0;
   uint8_t nvrol_step = 0;
   unsigned long nvrol_step_ms = 0;
-  String nvrol_status = "None";
+  String nvrol_status = "Idle";
 
   // Telemetry (Shared + Lishen)
   uint8_t end_of_charge = 0;
@@ -314,7 +312,6 @@ class CmfaEvBattery : public UdsCanBattery {
   uint16_t SOH = 99;
   int16_t current_raw = 2000;
   uint32_t instant_current_raw = 32767;
-  uint32_t averaged_current_raw = 32640;
   uint16_t pack_voltage = 0;
   int16_t highest_cell_temperature = 0;
   int16_t lowest_cell_temperature = 0;
