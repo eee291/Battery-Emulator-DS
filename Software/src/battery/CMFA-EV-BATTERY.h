@@ -39,6 +39,17 @@ class CmfaEvBattery : public UdsCanBattery {
   bool* allows_contactor_closing;
 
   uint16_t rescale_raw_SOC(uint32_t raw_SOC);
+  void enable_lishen_mode();
+  void handle_lbc2_response(CAN_frame rx_frame);
+  void poll_lbc2_and_nvrol(unsigned long currentMillis);
+  static uint8_t decode_fault_severity(uint8_t b3_127, uint8_t b2_3d7);
+  static int32_t decode_isolation_kOhm(uint16_t raw_431);
+
+  static constexpr uint8_t FAULT_SEVERITY_UNKNOWN = 0xFF;
+  static constexpr uint32_t LBC_UDS_REQUEST_ID = 0x79B;
+  static constexpr uint32_t LBC_UDS_RESPONSE_ID = 0x7BB;
+  static constexpr uint32_t LBC2_UDS_REQUEST_ID = 0x796;
+  static constexpr uint32_t LBC2_UDS_RESPONSE_ID = 0x7B6;
 
   static const int MAX_PACK_VOLTAGE_DV = 3060;
   static const int MIN_PACK_VOLTAGE_DV = 2185;
@@ -46,9 +57,11 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int MAX_CELL_VOLTAGE_MV = 4250;
   static const int MIN_CELL_VOLTAGE_MV = 2700;
 
+  // Shared & Sunwoda DIDs
   static const int PID_POLL_SOCZ = 0x9001;
   static const int PID_POLL_USOC = 0x9002;
   static const int PID_POLL_SOH_AVERAGE = 0x9003;
+  static const int PID_POLL_PACK_VOLTAGE = 0x9005;
   static const int PID_POLL_AVERAGE_VOLTAGE_OF_CELLS = 0x9006;
   static const int PID_POLL_HIGHEST_CELL_VOLTAGE = 0x9007;
   static const int PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE = 0x9008;
@@ -71,6 +84,24 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;
   static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING = 0x9243;
   static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING = 0x9245;
+
+  // Lishen (Type B / Zoe-style) DIDs
+  static const int PID_POLL_SOC_MIN = 0x91B9;
+  static const int PID_POLL_SOC_MAX = 0x91BA;
+  static const int PID_POLL_SOH_AVAILABLE_POWER = 0x91BC;
+  static const int PID_POLL_SOH_GENERATED_POWER = 0x91BD;
+  static const int PID_POLL_SAFETY_MODE_ROOT_CAUSE = 0x9216;
+  static const int PID_POLL_CUMULATIVE_ENERGY_IN_REGEN = 0x9247;
+  static const int PID_POLL_BALANCE_CAPACITY_TOTAL = 0x924F;
+  static const int PID_POLL_BALANCE_TIME_TOTAL = 0x9250;
+  static const int PID_POLL_BALANCE_CAPACITY_SLEEP = 0x9251;
+  static const int PID_POLL_BALANCE_TIME_SLEEP = 0x9252;
+  static const int PID_POLL_BMS_STATE = 0x9259;
+  static const int PID_POLL_100MS_CURRENT = 0x925D;
+  static const int PID_POLL_LISHEN_ABS_TIME_SAVED = 0x9261;
+  static const int PID_POLL_BALANCE_CAPACITY_WAKE = 0x9262;
+  static const int PID_POLL_BALANCE_TIME_WAKE = 0x9263;
+  static const int PID_POLL_TEMPORISATION = 0x9281;
 
   static const int PID_POLL_CELL_1 = 0x9021;
   static const int PID_POLL_CELL_2 = 0x9022;
@@ -145,6 +176,7 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_CELL_71 = 0x9069;
   static const int PID_POLL_CELL_72 = 0x906A;
 
+  // EVC TX frames (Note: 0x431 removed — 0x431 is transmitted by LBC2 on Lishen packs!)
   CAN_frame CMFA_1EA = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x1EA, .data = {0x00}};
   CAN_frame CMFA_125 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x125, .data = {0x7D, 0x7D, 0x7D, 0x07, 0x82, 0x6A, 0x8A}};
   CAN_frame CMFA_134 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x134, .data = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00}};
@@ -158,7 +190,6 @@ class CmfaEvBattery : public UdsCanBattery {
   CAN_frame CMFA_3D4 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x3D4, .data = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x04}};
   CAN_frame CMFA_3D5 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x3D5, .data = {0xFF, 0xFF, 0x1E, 0xE0, 0x00, 0x00, 0x00}};
   CAN_frame CMFA_42B = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x42B, .data = {0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00}};
-  CAN_frame CMFA_431 = {.FD = false, .ext_ID = false, .DLC = 2, .ID = 0x431, .data = {0xFF, 0xFC}};
   CAN_frame CMFA_442 = {.FD = false, .ext_ID = false, .DLC = 6, .ID = 0x442, .data = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10}};
   CAN_frame CMFA_443 = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x443, .data = {0x00, 0x2D, 0x00}};
   CAN_frame CMFA_500 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x500, .data = {0x00, 0xCE, 0x6F, 0x38, 0x03}};
@@ -167,7 +198,8 @@ class CmfaEvBattery : public UdsCanBattery {
   CAN_frame CMFA_5D5 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x5D5, .data = {0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame CMFA_69F = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x69F, .data = {0x16, 0x63, 0x22, 0x5F}};
 
-  // Per-instance state (dual-battery safe — no file-scope statics)
+  // Per-instance state (dual-battery safe)
+  bool is_lishen_bms = false;
   unsigned long boot_start_ms = 0;
   unsigned long wakeup_start_ms = 0;
   unsigned long last_minute_tick_ms = 0;
@@ -188,33 +220,55 @@ class CmfaEvBattery : public UdsCanBattery {
   uint8_t counter_100ms_443 = 0;
   uint16_t tick_100ms_count = 0;
 
-  // Startup retry state for 0x91C1 (time) & 0x91CF (mileage)
+  // Startup retry state for 0x91C1 / 0x9261 (time) & 0x91CF (mileage)
   unsigned long time_retry_start_ms = 0;
   uint8_t time_zero_retries = 0;
   bool time_finalized = false;
   unsigned long km_retry_start_ms = 0;
   bool km_finalized = false;
 
-  // 0 = Real IDLE_REV (3D7=2A, 43C=55), 1 = True Idle Bal (3D7=24, 3D4=98 02), 2 = NVROL Sleep, 3 = Exact SlowChg Test
+  // 0 = Real IDLE_REV, 1 = True Idle Bal (Sunwoda), 2 = NVROL Sleep, 3 = Exact SlowChg (Lishen Bal)
   uint8_t operating_mode = 0;
   uint8_t rx_127_b0 = 0;
   uint8_t rx_3d7_b0 = 0;
   uint8_t rx_43c_b0 = 0;
+  uint8_t severity_127 = 0;
+  uint8_t severity_3d7 = 0;
+  uint16_t isolation_431 = 0xFFFC;
   uint8_t uds_bms_state_901e = 0xFF;
   uint8_t uds_req_from_can_901f = 0xFF;
   uint8_t active_balance_cells = 0;
   String balance_hex_status = "None";
 
+  // LBC2 (0x796/0x7B6) standalone DTC reader/clearer + Lishen NVROL UDS sequencer
+  uint8_t lbc2_rx_buf[64] = {0};
+  uint16_t lbc2_expected_len = 0;
+  uint16_t lbc2_rx_len = 0;
+  unsigned long last_lbc2_poll_ms = 0;
+  bool lbc2_present = false;
+  String lbc2_dtc_str = "Not detected";
+  uint8_t lbc2_clear_step = 0;
+  unsigned long lbc2_clear_ms = 0;
+  uint8_t nvrol_step = 0;
+  unsigned long nvrol_step_ms = 0;
+  String nvrol_status = "None";
+
+  // Telemetry (Shared + Lishen)
   uint8_t end_of_charge = 0;
   uint8_t interlock_flag = 0;
   uint16_t soc_z = 0;
   uint16_t soc_u = 0;
+  int16_t cell_soc_min = INT16_MIN;
+  int16_t cell_soc_max = INT16_MIN;
+  uint16_t pack_voltage_uds_dV = 0;
   uint16_t max_regen_power = 0;
   uint16_t max_discharge_power = 0;
   int16_t average_temperature = 0;
   int16_t minimum_temperature = 0;
   int16_t maximum_temperature = 0;
   uint16_t maximum_charge_power = 0;
+  uint16_t soh_available_power = 0;
+  uint16_t soh_generated_power = 0;
   uint32_t average_voltage_of_cells = 0;
   uint16_t highest_cell_voltage_mv = 3700;
   uint16_t lowest_cell_voltage_mv = 3700;
@@ -223,11 +277,29 @@ class CmfaEvBattery : public UdsCanBattery {
   uint8_t lowest_cell_voltage_number = 0;
   uint32_t cumulative_energy_when_discharging = 0;
   uint32_t cumulative_energy_when_charging = 0;
+  uint32_t cumulative_energy_in_regen = 0;
   uint32_t pack_time_life = 0;
   uint32_t absolute_time_saved = 0;
   uint32_t initial_pack_time_life = UINT32_MAX;
   uint32_t initial_absolute_time_saved = UINT32_MAX;
+  uint32_t lishen_abs_time_9261 = 0;
+  uint32_t initial_lishen_abs_time_9261 = UINT32_MAX;
   uint16_t soh_average = 10000;
+  int16_t safety_mode_root_cause = -1;
+  uint8_t bms_state_9259 = 0;
+  uint8_t temporisation_9281 = 0xFF;
+  int32_t balance_capacity_total = 0;
+  int32_t balance_time_total = 0;
+  int32_t balance_capacity_sleep = 0;
+  int32_t balance_time_sleep = 0;
+  int32_t balance_capacity_wake = 0;
+  int32_t balance_time_wake = 0;
+  int32_t initial_balance_capacity_total = INT32_MIN;
+  int32_t initial_balance_time_total = INT32_MIN;
+  int32_t initial_balance_capacity_sleep = INT32_MIN;
+  int32_t initial_balance_time_sleep = INT32_MIN;
+  int32_t initial_balance_capacity_wake = INT32_MIN;
+  int32_t initial_balance_time_wake = INT32_MIN;
 
   uint8_t counter_10ms = 0;
   uint8_t content_125[16] = {0x07, 0x0C, 0x01, 0x06, 0x0B, 0x00, 0x05, 0x0A,
@@ -242,6 +314,7 @@ class CmfaEvBattery : public UdsCanBattery {
   uint16_t SOH = 99;
   int16_t current_raw = 2000;
   uint32_t instant_current_raw = 32767;
+  uint32_t averaged_current_raw = 32640;
   uint16_t pack_voltage = 0;
   int16_t highest_cell_temperature = 0;
   int16_t lowest_cell_temperature = 0;
