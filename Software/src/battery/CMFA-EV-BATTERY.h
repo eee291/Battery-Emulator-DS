@@ -6,7 +6,6 @@
 
 class CmfaEvBattery : public UdsCanBattery {
  public:
-  // Use this constructor for the second battery.
   CmfaEvBattery(DATALAYER_BATTERY_TYPE* datalayer_ptr, CAN_Interface targetCan) : UdsCanBattery(targetCan) {
     datalayer_battery = datalayer_ptr;
     allows_contactor_closing = nullptr;
@@ -14,7 +13,6 @@ class CmfaEvBattery : public UdsCanBattery {
     average_voltage_of_cells = 0;
   }
 
-  // Use the default constructor to create the first or single battery.
   CmfaEvBattery() : UdsCanBattery() {
     datalayer_battery = &datalayer.battery;
     allows_contactor_closing = &datalayer.system.status.battery_allows_contactor_closing;
@@ -31,8 +29,6 @@ class CmfaEvBattery : public UdsCanBattery {
   const char* get_dtc_json_filename() override { return "cmfa_dacia_spring_renault_kze_dtc.json"; }
 
   bool supports_charged_energy() { return true; }
-
-  // Wired to GET /updateFakeBattery?battery=1&SOH=X for the 3 mode buttons on /advanced
   void set_fake_soh(float mode) override;
 
  protected:
@@ -44,13 +40,12 @@ class CmfaEvBattery : public UdsCanBattery {
 
   uint16_t rescale_raw_SOC(uint32_t raw_SOC);
 
-  static const int MAX_PACK_VOLTAGE_DV = 3060;  // 72 cells * 4.25V = 306.0V
+  static const int MAX_PACK_VOLTAGE_DV = 3060;
   static const int MIN_PACK_VOLTAGE_DV = 2185;
   static const int MAX_CELL_DEVIATION_MV = 100;
   static const int MAX_CELL_VOLTAGE_MV = 4250;
   static const int MIN_CELL_VOLTAGE_MV = 2700;
 
-  // OBD2 PID polls
   static const int PID_POLL_SOCZ = 0x9001;
   static const int PID_POLL_USOC = 0x9002;
   static const int PID_POLL_SOH_AVERAGE = 0x9003;
@@ -59,7 +54,6 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_CELL_NUMBER_HIGHEST_VOLTAGE = 0x9008;
   static const int PID_POLL_LOWEST_CELL_VOLTAGE = 0x9009;
   static const int PID_POLL_CELL_NUMBER_LOWEST_VOLTAGE = 0x900A;
-  static const int PID_POLL_CURRENT_OFFSET = 0x900C;
   static const int PID_POLL_INSTANT_CURRENT = 0x900D;
   static const int PID_POLL_MAX_REGEN = 0x900E;
   static const int PID_POLL_MAX_DISCHARGE_POWER = 0x900F;
@@ -70,12 +64,13 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_MAX_CHARGE_POWER = 0x9018;
   static const int PID_POLL_END_OF_CHARGE_FLAG = 0x9019;
   static const int PID_POLL_INTERLOCK_FLAG = 0x901A;
-  static const int PID_POLL_BATTERY_IDENTIFICATION = 0x901B;
-  static const int PID_POLL_100MS_CURRENT = 0x925D;
-  static const int PID_POLL_TEMPORISATION = 0x9281;
-  static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;       // Batt mileage ((val & 0x7FFFFFFF) >> 5) -> 0x3D4 B0..2
-  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x91C1;  // Pack life time in minutes -> 0x3D4 B3..5
+  static const int PID_POLL_BMS_STATE_ON_CAN = 0x901E;
+  static const int PID_POLL_REQUEST_FROM_CAN = 0x901F;
   static const int PID_POLL_BALANCE_SWITCHES = 0x912B;
+  static const int PID_POLL_ABSOLUTE_TIME_SAVED = 0x91C1;
+  static const int PID_POLL_PACK_TIME_LIFE = 0x91CF;
+  static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING = 0x9243;
+  static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING = 0x9245;
 
   static const int PID_POLL_CELL_1 = 0x9021;
   static const int PID_POLL_CELL_2 = 0x9022;
@@ -150,9 +145,6 @@ class CmfaEvBattery : public UdsCanBattery {
   static const int PID_POLL_CELL_71 = 0x9069;
   static const int PID_POLL_CELL_72 = 0x906A;
 
-  static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_CHARGING = 0x9243;
-  static const int PID_POLL_CUMULATIVE_ENERGY_WHEN_DISCHARGING = 0x9245;
-
   CAN_frame CMFA_1EA = {.FD = false, .ext_ID = false, .DLC = 1, .ID = 0x1EA, .data = {0x00}};
   CAN_frame CMFA_125 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x125, .data = {0x7D, 0x7D, 0x7D, 0x07, 0x82, 0x6A, 0x8A}};
   CAN_frame CMFA_134 = {.FD = false, .ext_ID = false, .DLC = 8, .ID = 0x134, .data = {0x01, 0x89, 0x7E, 0x38, 0xA2, 0xEC, 0x80, 0x00}};
@@ -169,27 +161,47 @@ class CmfaEvBattery : public UdsCanBattery {
   CAN_frame CMFA_431 = {.FD = false, .ext_ID = false, .DLC = 2, .ID = 0x431, .data = {0xFF, 0xFC}};
   CAN_frame CMFA_442 = {.FD = false, .ext_ID = false, .DLC = 6, .ID = 0x442, .data = {0x00, 0x00, 0x2B, 0x00, 0x00, 0x10}};
   CAN_frame CMFA_443 = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x443, .data = {0x00, 0x2D, 0x00}};
-  CAN_frame CMFA_500 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x500, .data = {0x02, 0xBE, 0x57, 0x49, 0x28}};
+  CAN_frame CMFA_500 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x500, .data = {0x00, 0xCE, 0x6F, 0x38, 0x03}};
   CAN_frame CMFA_511 = {.FD = false, .ext_ID = false, .DLC = 7, .ID = 0x511, .data = {0x04, 0x45, 0x82, 0xC9, 0x43, 0x17, 0xBC}};
   CAN_frame CMFA_59B = {.FD = false, .ext_ID = false, .DLC = 3, .ID = 0x59B, .data = {0x00, 0x02, 0x00}};
   CAN_frame CMFA_5D5 = {.FD = false, .ext_ID = false, .DLC = 5, .ID = 0x5D5, .data = {0x00, 0x00, 0x00, 0x00, 0x00}};
   CAN_frame CMFA_69F = {.FD = false, .ext_ID = false, .DLC = 4, .ID = 0x69F, .data = {0x16, 0x63, 0x22, 0x5F}};
 
+  // Per-instance state (dual-battery safe — no file-scope statics)
   unsigned long boot_start_ms = 0;
   unsigned long wakeup_start_ms = 0;
   unsigned long last_minute_tick_ms = 0;
+  unsigned long mode_enter_ms = 0;
+  unsigned long sleep_seq_start_ms = 0;
+  unsigned long last_bms_rx_ms = 0;
+  unsigned long wake_burst_start_ms = 0;
+  uint8_t wake_burst_stage = 0;
+  uint8_t wake_burst_cycle = 0xFF;
+  bool has_rx_127 = false;
+  bool waking_from_sleep = false;
   bool wakeup_started = false;
+  bool cold_boot_complete = false;
+  bool transition_from_idle_rev = false;
+  bool flip_3d3 = false;
+  uint8_t flip_3d3_cnt = 0;
   uint8_t subslot_100ms = 0;
   uint8_t counter_100ms_443 = 0;
   uint16_t tick_100ms_count = 0;
+
+  // Startup retry state for 0x91C1 (time) & 0x91CF (mileage)
+  unsigned long time_retry_start_ms = 0;
+  uint8_t time_zero_retries = 0;
+  bool time_finalized = false;
+  unsigned long km_retry_start_ms = 0;
+  bool km_finalized = false;
+
+  // 0 = Real IDLE_REV (3D7=2A, 43C=55), 1 = True Idle Bal (3D7=24, 3D4=98 02), 2 = NVROL Sleep, 3 = Exact SlowChg Test
+  uint8_t operating_mode = 0;
   uint8_t rx_127_b0 = 0;
   uint8_t rx_3d7_b0 = 0;
   uint8_t rx_43c_b0 = 0;
-
-  // 0 = Normal Drive, 1 = True Idle Balance, 2 = Sleep Balance (NVROL)
-  uint8_t operating_mode = 0;
-  unsigned long sleep_seq_start_ms = 0;
-  unsigned long last_bms_rx_ms = 0;
+  uint8_t uds_bms_state_901e = 0xFF;
+  uint8_t uds_req_from_can_901f = 0xFF;
   uint8_t active_balance_cells = 0;
   String balance_hex_status = "None";
 
@@ -222,7 +234,6 @@ class CmfaEvBattery : public UdsCanBattery {
                              0x0F, 0x04, 0x09, 0x0E, 0x03, 0x08, 0x0D, 0x02};
   uint8_t content_135[16] = {0x85, 0xD5, 0x25, 0x75, 0xC5, 0x15, 0x65, 0xB5,
                              0x05, 0x55, 0xA5, 0xF5, 0x45, 0x95, 0xE5, 0x35};
-  unsigned long previousMillis100ms = 0;
   unsigned long previousMillis10ms = 0;
 
   uint8_t heartbeat = 0;
@@ -231,7 +242,6 @@ class CmfaEvBattery : public UdsCanBattery {
   uint16_t SOH = 99;
   int16_t current_raw = 2000;
   uint32_t instant_current_raw = 32767;
-  uint32_t averaged_current_raw = 32640;
   uint16_t pack_voltage = 0;
   int16_t highest_cell_temperature = 0;
   int16_t lowest_cell_temperature = 0;
