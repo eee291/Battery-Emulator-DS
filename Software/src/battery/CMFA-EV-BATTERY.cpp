@@ -726,44 +726,49 @@ uint16_t CmfaEvBattery::handle_pid(uint16_t pid, uint32_t value, const uint8_t* 
           if (active) total_bits++;
           datalayer_battery->status.cell_balancing_status.set(i, active);
         }
-      }
-      active_balance_cells = total_bits;
-      if (total_bits == 0) {
-        balance_summary = "None";
-      } else if (total_bits == cells) {
-        balance_summary = "All " + String(cells) + " cells";
-      } else if (total_bits > 50) {
-        String off_list = "";
-        uint8_t off_cnt = 0;
-        for (uint8_t i = 0; i < cells; i++) {
-          if (!datalayer_battery->status.cell_balancing_status[i]) {
-            if (off_cnt > 0) off_list += ", ";
-            if (off_cnt < 8) {
-              off_list += "#" + String(i + 1);
-            } else {
-              off_list += "...";
-              break;
+        active_balance_cells = total_bits;
+        if (total_bits == 0) {
+          balance_summary = "None";
+        } else if (total_bits == cells) {
+          balance_summary = "All " + String(cells) + " cells";
+        } else if (total_bits > 50) {
+          String off_list = "";
+          uint8_t off_cnt = 0;
+          for (uint8_t i = 0; i < cells; i++) {
+            bool active = (data[length - 1 - (i >> 3)] >> (i & 7)) & 0x01;
+            if (!active) {
+              if (off_cnt > 0) off_list += ", ";
+              if (off_cnt < 8) {
+                off_list += "#" + String(i + 1);
+              } else {
+                off_list += "...";
+                break;
+              }
+              off_cnt++;
             }
-            off_cnt++;
           }
+          balance_summary = "All except " + off_list;
+        } else {
+          String on_list = "";
+          uint8_t on_cnt = 0;
+          for (uint8_t i = 0; i < cells; i++) {
+            bool active = (data[length - 1 - (i >> 3)] >> (i & 7)) & 0x01;
+            if (active) {
+              if (on_cnt > 0) on_list += ", ";
+              if (on_cnt < 10) {
+                on_list += "#" + String(i + 1);
+              } else {
+                on_list += "...";
+                break;
+              }
+              on_cnt++;
+            }
+          }
+          balance_summary = on_list;
         }
-        balance_summary = "All except " + off_list;
       } else {
-        String on_list = "";
-        uint8_t on_cnt = 0;
-        for (uint8_t i = 0; i < cells; i++) {
-          if (datalayer_battery->status.cell_balancing_status[i]) {
-            if (on_cnt > 0) on_list += ", ";
-            if (on_cnt < 10) {
-              on_list += "#" + String(i + 1);
-            } else {
-              on_list += "...";
-              break;
-            }
-            on_cnt++;
-          }
-        }
-        balance_summary = on_list;
+        active_balance_cells = 0;
+        balance_summary = "None";
       }
       break;
     }
